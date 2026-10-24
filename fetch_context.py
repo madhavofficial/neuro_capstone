@@ -1171,6 +1171,33 @@ def fetch_all_context(protein_name, variant_input=None):
     print(f"[OK] Context saved to {save_path}")
     return context_data
 
+
+def fetch_alphamissense_only(protein_name: str, variant_input: str) -> dict:
+    """Fetch the AlphaMissense score needed by the structure benchmark.
+
+    Unlike :func:`fetch_all_context`, this intentionally does not call ClinVar
+    (or any other clinical database).  It is the safe entrypoint for creating
+    the benchmark's predictor input: the returned object contains an
+    AlphaMissense score and mapping provenance, never a clinical label.
+    """
+    uid, _sequence, gene, _refseq_ids = get_protein_metadata(protein_name)
+    if not uid:
+        return {"gene": protein_name.upper(), "variant": variant_input, "alphamissense_score": None}
+    parsed = normalize_variant(variant_input)
+    if not parsed:
+        return {"gene": gene, "variant": variant_input, "alphamissense_score": None, "uniprot_id": uid}
+    old_aa, position, new_aa = parsed
+    mapping = get_genomic_coordinates(gene, old_aa, position, new_aa, uniprot_id=uid)
+    result = get_alphamissense_sniper(gene, variant_input, genomic_mapping=mapping, uniprot_id=uid)
+    score = result.get("score") if isinstance(result, dict) else None
+    return {
+        "gene": gene,
+        "variant": variant_input,
+        "uniprot_id": uid,
+        "genomic_mapping": mapping,
+        "alphamissense_score": float(score) if score is not None else None,
+    }
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("protein", type=str, help="Gene Symbol (e.g., SNCA)")

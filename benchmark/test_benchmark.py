@@ -40,6 +40,19 @@ class BenchmarkTests(unittest.TestCase):
             self.assertTrue(row["json_schema_valid"])
             self.assertEqual(row["prediction"], "vus")
 
+    def test_structure_only_metrics_and_clinical_feature_guard(self):
+        rows = [
+            {"variant_id": "p1", "clinical_label": "pathogenic", "alphamissense_score": 0.2, "structure_features": {"delta_volume": 3.0, "sasa": 1.0}},
+            {"variant_id": "p2", "clinical_label": "pathogenic", "alphamissense_score": 0.8, "structure_features": {"delta_volume": 2.0, "sasa": 1.0}},
+            {"variant_id": "b1", "clinical_label": "benign", "alphamissense_score": 0.1, "structure_features": {"delta_volume": -2.0, "sasa": 9.0}},
+            {"variant_id": "b2", "clinical_label": "benign", "alphamissense_score": 0.2, "structure_features": {"delta_volume": -3.0, "sasa": 9.0}},
+        ]
+        metrics = benchmark.calculate_structure_only_metrics(rows, bootstrap_iterations=100)
+        self.assertIn("auroc", metrics)
+        self.assertTrue(metrics["clinical_metadata_withheld_from_features"])
+        with self.assertRaises(ValueError):
+            benchmark.assert_structure_only_features({"clinvar_significance": 1.0})
+
 
 if __name__ == "__main__":
     unittest.main()

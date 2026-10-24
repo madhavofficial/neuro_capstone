@@ -38,6 +38,7 @@ SYNTHESIS_SCHEMA = {
         "claims": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["text", "pmid", "claim_type"], "properties": {"text": {"type": "string"}, "pmid": {"type": ["string", "null"]}, "claim_type": {"type": "string"}}}},
     },
 }
+CLINICAL_KEYS = ("clinvar", "clinical", "significance", "review_status", "condition", "lovd", "clingen", "dbsnp")
 
 
 def _now() -> str:
@@ -75,10 +76,26 @@ def _json_request(url: str, payload: dict[str, Any], key: str) -> dict[str, Any]
         return json.loads(response.read().decode())
 
 
+def _withhold_clinical_fields(value: Any) -> Any:
+    """Remove clinical annotations before any benchmark predictor sees input."""
+    if isinstance(value, dict):
+        return {
+            key: _withhold_clinical_fields(item)
+            for key, item in value.items()
+            if not any(token in key.lower() for token in CLINICAL_KEYS)
+        }
+    if isinstance(value, list):
+        return [_withhold_clinical_fields(item) for item in value]
+    return value
+
+
 def _baseline_synthesis(payload: dict[str, Any], target: dict[str, str]) -> dict[str, Any]:
     status = str(payload.get("status", "LOW_CONFIDENCE"))
-    prediction = _clinical_class(payload.get("clinical_label")) or "vus"
-    uncertain = prediction == "vus" or status != "SUCCESS"
+    # Never turn a ClinVar-derived label into a benchmark prediction.  The
+    # offline baseline is deliberately conservative until a structure-only
+    # scorer supplies a score.
+    prediction = "vus"
+    uncertain = True
     return {"prediction": prediction, "conclusion": "uncertain; evidence is insufficient for a definitive classification" if uncertain else f"evidence supports a {prediction} classification", "uncertainty": uncertain, "scope": "variant", "claims": []}
 
 
@@ -89,7 +106,11 @@ def _model_synthesis(payload: dict[str, Any], target: dict[str, str], spec: dict
         return _baseline_synthesis(payload, target), {"provider": provider, "model": spec["model"], "mode": "deterministic_baseline", "error": "missing_api_key"}
     endpoint = "https://api.groq.com/openai/v1/chat/completions" if provider == "groq" else "https://openrouter.ai/api/v1/chat/completions"
     system = "You are a cautious biomedical evidence synthesizer. Use only supplied evidence. Set prediction to exactly one of pathogenic, benign, or vus; use vus for conflicting, insufficient, or uncertain evidence. Preserve VUS uncertainty. Every factual claim must cite a supplied PMID or be explicitly marked as unsupported. Do not use gene-level evidence as exact-variant evidence. Return only JSON matching the schema."
-    user = json.dumps({"target": target, "payload": payload}, ensure_ascii=False)
+    predictor_payload = _withhold_clinical_fields(payload)
+    # Gold labels and ClinVar IDs stay in the evaluation row, never in the
+    # model prompt.
+    model_target = {key: target[key] for key in ("variant_id", "gene", "variant") if key in target}
+    user = json.dumps({"target": model_target, "payload": predictor_payload}, ensure_ascii=False)
     request_payload = {"model": spec["model"], "temperature": 0, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "response_format": {"type": "json_schema", "json_schema": {"name": "evidence_synthesis", "strict": True, "schema": SYNTHESIS_SCHEMA}}}
     try:
         data = _json_request(endpoint, request_payload, key)
@@ -164,7 +185,8 @@ def run_full(gold_path: Path, *, model_specs: list[dict[str, str]], ablations: t
                         stage_cache[cache_key] = _run_stages(target, ablation, run_dir)
                     payload, stages = stage_cache[cache_key]
                     (run_dir / "payload.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-                    synthesis, model_meta = _model_synthesis(payload, target, spec) if spec.get("provider") else (_baseline_synthesis(payload, target), {"mode": "deterministic_baseline"})
+                    predictor_payload = _withhold_clinical_fields(payload)
+                    synthesis, model_meta = _model_synthesis(predictor_payload, target, spec) if spec.get("provider") else (_baseline_synthesis(predictor_payload, target), {"mode": "deterministic_baseline"})
                     synthesis_path = run_dir / "synthesis.json"
                     synthesis_path.write_text(json.dumps(synthesis, indent=2), encoding="utf-8")
                     schema_ok, claims, uncertainty, scope_mistake = _check_synthesis(synthesis, payload, target)

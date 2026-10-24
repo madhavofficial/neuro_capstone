@@ -885,6 +885,65 @@ def calculate_physics_metrics(pdb_path: str, variant_code: str, *, chain_id: str
     # Keep pipeline output clean; CLI printing happens in __main__.
     return analyze_protein(pdb_path, variant_code, chain_id=chain_id, verbose=False)
 
+
+# These are the only values from this module that are permitted to enter the
+# structure-only benchmark.  Keep this conversion here (rather than in a
+# caller) so it is easy to audit exactly what the classifier sees.
+STRUCTURE_FEATURE_NAMES = (
+    "delta_volume", "delta_hydrophobicity", "delta_charge", "sasa",
+    "plddt_confidence", "salt_bridges_lost", "salt_bridges_gained",
+    "disulfides_lost", "disulfides_gained", "h_bonds_lost_est",
+    "h_bonds_gained_est", "is_buried", "is_partially_exposed",
+    "is_exposed", "is_alpha_helix", "is_beta_sheet", "is_loop",
+    "glycine_flexibility_lost", "proline_helix_breaker",
+)
+
+
+def structure_feature_vector(analysis: dict | None) -> dict[str, float]:
+    """Return an auditable numerical vector from a physics analysis.
+
+    This deliberately accepts only output from :func:`analyze_protein` and
+    never reads context, ClinVar, disease names, or any clinical annotation.
+    Missing structure values are represented as ``None`` by callers; a valid
+    analysis always produces this fixed list of numerical features.
+    """
+    if not isinstance(analysis, dict):
+        raise ValueError("structure analysis must be an object")
+    deltas = analysis.get("deltas", {})
+    context = analysis.get("structural_context_wt", {})
+    audit = analysis.get("stability_audit", {})
+    if not all(isinstance(value, dict) for value in (deltas, context, audit)):
+        raise ValueError("structure analysis is missing required feature blocks")
+    exposure = str(context.get("exposure", ""))
+    secondary = str(context.get("secondary_structure", ""))
+    strain = str(audit.get("backbone_strain", ""))
+    vector = {
+        "delta_volume": float(deltas.get("delta_volume", 0.0)),
+        "delta_hydrophobicity": float(deltas.get("delta_hydrophobicity", 0.0)),
+        "delta_charge": float(deltas.get("delta_charge", 0.0)),
+        "sasa": float(context.get("sasa", 0.0)),
+        "plddt_confidence": float(context.get("plddt_confidence", 0.0)),
+        "salt_bridges_lost": float(len(audit.get("salt_bridges_lost", []))),
+        "salt_bridges_gained": float(len(audit.get("salt_bridges_gained", []))),
+        "disulfides_lost": float(len(audit.get("disulfides_lost", []))),
+        "disulfides_gained": float(len(audit.get("disulfides_gained", []))),
+        "h_bonds_lost_est": float(audit.get("h_bonds_lost_est", 0.0)),
+        "h_bonds_gained_est": float(audit.get("h_bonds_gained_est", 0.0)),
+        "is_buried": float(exposure == "Buried"),
+        "is_partially_exposed": float(exposure == "Partially Exposed"),
+        "is_exposed": float(exposure == "Exposed"),
+        "is_alpha_helix": float(secondary in {"Alpha Helix", "Helix-3", "Helix-5"}),
+        "is_beta_sheet": float("Sheet" in secondary or "Strand" in secondary),
+        "is_loop": float(secondary in {"Loop", "Turn", "Bend", ""}),
+        "glycine_flexibility_lost": float(strain == "Glycine Flexibility Lost"),
+        "proline_helix_breaker": float(strain == "Proline Helix Breaker"),
+    }
+    # An assertion makes accidental additions of labels/annotations fail close
+    # to their source instead of silently contaminating a benchmark export.
+    if tuple(vector) != STRUCTURE_FEATURE_NAMES:
+        raise AssertionError("structure feature schema changed unexpectedly")
+    return vector
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Analyze intrinsic residue deltas and (optionally) WT-vs-MUT structural deltas.")
     parser.add_argument("pdb", nargs="?", help="Path to PDB file (single-structure mode)")

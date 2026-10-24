@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from benchmark.full_runner import write_html_report, write_markdown_report, write_model_comparison
+from benchmark.full_runner import _withhold_clinical_fields, write_html_report, write_markdown_report, write_model_comparison
 
 
 class FullRunnerTests(unittest.TestCase):
@@ -16,6 +16,17 @@ class FullRunnerTests(unittest.TestCase):
             self.assertIn("Ablation comparison", (root / "report.html").read_text())
             self.assertIn("benchmark report", (root / "report.md").read_text())
             self.assertIn("baseline", (root / "models.csv").read_text())
+
+    def test_clinical_fields_are_removed_before_synthesis(self):
+        payload = {
+            "clinical_label": "Pathogenic",
+            "clinical_context": {"clinvar": {"clinical_significance": "Pathogenic"}},
+            "physics_vector": {"deltas": {"delta_volume": 10}},
+        }
+        clean = _withhold_clinical_fields(payload)
+        self.assertNotIn("clinical_label", clean)
+        self.assertNotIn("clinical_context", clean)
+        self.assertEqual(clean["physics_vector"]["deltas"]["delta_volume"], 10)
 
 
 if __name__ == "__main__":

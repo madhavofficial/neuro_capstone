@@ -11,7 +11,9 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
+import random
 import re
 import shlex
 import subprocess
@@ -26,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DIR = ROOT / "data" / "benchmarks"
 ABLATIONS = ("clinical_only", "literature_only", "physics_only", "all_evidence")
 VALID_LABELS = {"pathogenic", "benign", "vus"}
+CLINICAL_FEATURE_TOKENS = ("clinvar", "clinical", "significance", "review_status", "condition", "label")
+MISSENSE_EXCLUDED_GENES = {"C9ORF72", "GRN"}
 
 
 def _now() -> str:
@@ -50,6 +54,8 @@ def load_gold(path: Path) -> list[dict[str, Any]]:
     if rows and not required.issubset(rows[0]):
         raise ValueError(f"gold set is missing columns: {sorted(required - set(rows[0]))}")
     for row in rows:
+        if row.get("gene", "").strip().upper() in MISSENSE_EXCLUDED_GENES:
+            raise ValueError(f"{row.get('gene')} is excluded from the missense benchmark")
         row["label"] = row["label"].strip().lower()
         if row["label"] not in VALID_LABELS:
             raise ValueError(f"invalid gold label for {row.get('variant_id')}: {row['label']}")
@@ -62,6 +68,187 @@ def load_gold(path: Path) -> list[dict[str, Any]]:
     if not resolved:
         raise ValueError("gold set contains no resolved ClinVar records; run prepare_gold_set.py")
     return resolved
+
+
+def assert_structure_only_features(features: Any) -> None:
+    """Fail if clinical metadata has leaked into the predictor vector."""
+    if not isinstance(features, dict) or not features:
+        raise ValueError("structure_features must be a non-empty object")
+    for key, value in features.items():
+        normalised = _normalise(key)
+        if any(_normalise(token) in normalised for token in CLINICAL_FEATURE_TOKENS):
+            raise ValueError(f"clinical field leaked into structure feature vector: {key}")
+        if isinstance(value, (dict, list, tuple)):
+            raise ValueError(f"structure feature {key} must be a scalar")
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"structure feature {key} is not numeric") from exc
+        if not math.isfinite(number):
+            raise ValueError(f"structure feature {key} is not finite")
+
+
+def load_structure_features(path: Path) -> list[dict[str, Any]]:
+    """Load the CSV/JSON export produced by export_structure_features.py."""
+    if path.suffix.lower() == ".json":
+        raw = _read_json(path, [])
+        if not isinstance(raw, list):
+            raise ValueError("structure feature JSON must be an array")
+        rows = raw
+    else:
+        with path.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+    usable: list[dict[str, Any]] = []
+    for row in rows:
+        raw_features = row.get("structure_features")
+        if isinstance(raw_features, str):
+            if not raw_features.strip():
+                continue
+            raw_features = json.loads(raw_features)
+        if not isinstance(raw_features, dict):
+            continue
+        assert_structure_only_features(raw_features)
+        label = str(row.get("clinical_label", row.get("gold_label", ""))).strip().lower()
+        if label not in {"pathogenic", "benign", "vus"}:
+            raise ValueError(f"invalid clinical_label for {row.get('variant_id')}")
+        score = row.get("alphamissense_score")
+        try:
+            alpha = float(score) if score not in {None, ""} else None
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid AlphaMissense score for {row.get('variant_id')}") from exc
+        usable.append({
+            "variant_id": row.get("variant_id", ""), "gene": row.get("gene", ""),
+            "variant": row.get("variant", ""), "clinical_label": label,
+            "alphamissense_score": alpha,
+            "structure_features": {key: float(value) for key, value in raw_features.items()},
+        })
+    return usable
+
+
+def _auc(labels: list[int], scores: list[float]) -> float:
+    positives = sum(labels)
+    negatives = len(labels) - positives
+    if not positives or not negatives:
+        raise ValueError("AUROC needs at least one pathogenic and one benign variant")
+    # Mann-Whitney U with average ranks for tied values.
+    ordered = sorted(enumerate(scores), key=lambda item: item[1])
+    ranks = [0.0] * len(scores)
+    index = 0
+    while index < len(ordered):
+        end = index + 1
+        while end < len(ordered) and ordered[end][1] == ordered[index][1]:
+            end += 1
+        rank = (index + 1 + end) / 2.0
+        for original_index, _score in ordered[index:end]:
+            ranks[original_index] = rank
+        index = end
+    return (sum(rank for rank, label in zip(ranks, labels) if label) - positives * (positives + 1) / 2) / (positives * negatives)
+
+
+def _logistic_scores_leave_one_out(rows: list[dict[str, Any]]) -> list[float]:
+    """Fit a small L2 logistic model using only structure features per fold."""
+    feature_names = sorted({key for row in rows for key in row["structure_features"]})
+    values = [[row["structure_features"].get(key, 0.0) for key in feature_names] for row in rows]
+    labels = [int(row["clinical_label"] == "pathogenic") for row in rows]
+    predictions: list[float] = []
+    for held_out in range(len(rows)):
+        train_indexes = [index for index in range(len(rows)) if index != held_out]
+        train = [values[index] for index in train_indexes]
+        train_labels = [labels[index] for index in train_indexes]
+        if not any(train_labels) or all(train_labels):
+            raise ValueError("each leave-one-out training fold needs both classes")
+        means = [sum(vector[col] for vector in train) / len(train) for col in range(len(feature_names))]
+        scales = [math.sqrt(sum((vector[col] - means[col]) ** 2 for vector in train) / len(train)) or 1.0 for col in range(len(feature_names))]
+        x_train = [[(value - means[col]) / scales[col] for col, value in enumerate(vector)] for vector in train]
+        x_test = [(value - means[col]) / scales[col] for col, value in enumerate(values[held_out])]
+        weights = [0.0] * len(feature_names)
+        intercept = 0.0
+        positive_weight = len(train_labels) / (2 * sum(train_labels))
+        negative_weight = len(train_labels) / (2 * (len(train_labels) - sum(train_labels)))
+        for _ in range(600):
+            grad_w = [0.0] * len(feature_names)
+            grad_b = 0.0
+            for vector, label in zip(x_train, train_labels):
+                logit = max(-35.0, min(35.0, intercept + sum(weight * value for weight, value in zip(weights, vector))))
+                probability = 1.0 / (1.0 + math.exp(-logit))
+                sample_weight = positive_weight if label else negative_weight
+                residual = (probability - label) * sample_weight
+                grad_b += residual
+                for col, value in enumerate(vector):
+                    grad_w[col] += residual * value
+            rate = 0.08 / len(x_train)
+            intercept -= rate * grad_b
+            for col in range(len(weights)):
+                weights[col] -= rate * (grad_w[col] + 0.05 * weights[col])
+        logit = max(-35.0, min(35.0, intercept + sum(weight * value for weight, value in zip(weights, x_test))))
+        predictions.append(1.0 / (1.0 + math.exp(-logit)))
+    return predictions
+
+
+def bootstrap_auc_ci(labels: list[int], scores: list[float], *, iterations: int = 2000, seed: int = 20261017) -> tuple[float, float]:
+    """Stratified percentile 95% bootstrap CI for an AUROC."""
+    if iterations < 100:
+        raise ValueError("use at least 100 bootstrap iterations")
+    rng = random.Random(seed)
+    positive = [(label, score) for label, score in zip(labels, scores) if label]
+    negative = [(label, score) for label, score in zip(labels, scores) if not label]
+    samples = []
+    for _ in range(iterations):
+        sample = [rng.choice(positive) for _ in positive] + [rng.choice(negative) for _ in negative]
+        samples.append(_auc([label for label, _ in sample], [score for _, score in sample]))
+    samples.sort()
+    return samples[int(0.025 * (iterations - 1))], samples[int(0.975 * (iterations - 1))]
+
+
+def calculate_structure_only_metrics(rows: list[dict[str, Any]], *, alphamissense_threshold: float = 0.564, bootstrap_iterations: int = 2000) -> dict[str, Any]:
+    """Compute held-out structure-only AUROC and AlphaMissense rescue counts.
+
+    ``clinical_label`` is read only after scores are generated, as the held-out
+    target used for fitting/evaluation.  It never enters ``structure_features``.
+    """
+    classified = [row for row in rows if row["clinical_label"] in {"pathogenic", "benign"}]
+    if len(classified) < 4:
+        raise ValueError("need at least four pathogenic/benign feature rows")
+    scores = _logistic_scores_leave_one_out(classified)
+    labels = [int(row["clinical_label"] == "pathogenic") for row in classified]
+    auc = _auc(labels, scores)
+    ci_low, ci_high = bootstrap_auc_ci(labels, scores, iterations=bootstrap_iterations)
+    rescued = [
+        row for row, score in zip(classified, scores)
+        if row["clinical_label"] == "pathogenic" and row["alphamissense_score"] is not None
+        and row["alphamissense_score"] < alphamissense_threshold and score >= 0.5
+    ]
+    rescue_slice = [
+        row for row in classified
+        if row["clinical_label"] == "pathogenic" and row["alphamissense_score"] is not None
+        and row["alphamissense_score"] < alphamissense_threshold
+    ]
+    return {
+        "analysis": "structure_only_leave_one_out_logistic_regression",
+        "n_feature_rows": len(rows), "n_evaluable": len(classified),
+        "n_pathogenic": sum(labels), "n_benign": len(labels) - sum(labels),
+        "auroc": round(auc, 4), "auroc_95_ci": [round(ci_low, 4), round(ci_high, 4)],
+        "ci_method": f"stratified percentile bootstrap ({bootstrap_iterations} replicates; seed=20261017)",
+        "alphamissense_false_negative_threshold": alphamissense_threshold,
+        "structure_positive_threshold": 0.5,
+        "rescue_slice_count": len(rescue_slice),
+        "rescued_false_negative_count": len(rescued),
+        "rescued_variant_ids": [row["variant_id"] for row in rescued],
+        "clinical_metadata_withheld_from_features": True,
+    }
+
+
+def write_structure_only_report(metrics: dict[str, Any], path: Path) -> None:
+    lines = [
+        "# Structure-only benchmark report", "",
+        "## Leakage control", "",
+        "ClinVar-derived clinical significance was withheld from the feature vector. `clinical_label` was used only as the held-out evaluation target.", "",
+        "## Results", "", "| Metric | Value |", "|---|---:|",
+    ]
+    for key in ("n_feature_rows", "n_evaluable", "n_pathogenic", "n_benign", "auroc", "auroc_95_ci", "rescue_slice_count", "rescued_false_negative_count", "rescued_variant_ids"):
+        lines.append(f"| {key} | {metrics.get(key)} |")
+    lines.extend(["", "## Methods", "", f"- AUROC: leave-one-out L2 logistic regression using only numerical structure features.", f"- Confidence interval: {metrics['ci_method']}.", f"- Rescue slice: pathogenic variants with AlphaMissense < {metrics['alphamissense_false_negative_threshold']}; a rescue is a structure-only probability ≥ {metrics['structure_positive_threshold']}.", ""])
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def validate_payload(payload: Any) -> tuple[bool, list[str]]:
@@ -192,8 +379,11 @@ def calculate_metrics(rows: list[dict[str, Any]], *, _nested: bool = False) -> d
 def _default_synthesis(payload: dict[str, Any], gold_label: str) -> dict[str, Any]:
     """Deterministic baseline; useful for schema/grounding tests and offline CI."""
     status = str(payload.get("status", "UNCERTAIN"))
-    prediction = _clinical_class(payload.get("clinical_label")) or "vus"
-    uncertainty = prediction == "vus" or status in {"LOW_CONFIDENCE", "STRUCTURAL_DISCOVERY_VUS", "PREDICTED_PATHOGENIC_VUS"}
+    # ``gold_label`` and ``clinical_label`` must never determine a prediction.
+    # A non-predictive baseline is safer than silently measuring ClinVar
+    # agreement with ClinVar.
+    prediction = "vus"
+    uncertainty = True
     return {
         "prediction": prediction,
         "conclusion": "uncertain; additional evidence is required" if uncertainty else f"evidence supports a {prediction} classification",
@@ -286,10 +476,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="validate gold set and print expected run count")
     parser.add_argument("--compare", nargs="+", metavar="MODEL=RESULTS_JSONL", help="aggregate model result files")
     parser.add_argument("--comparison-output", type=Path, default=DEFAULT_DIR / "model_comparison.csv")
+    parser.add_argument("--structure-features", type=Path, help="CSV/JSON from benchmark.export_structure_features")
+    parser.add_argument("--structure-report", type=Path, default=DEFAULT_DIR / "structure_only_report.md")
+    parser.add_argument("--alphamissense-threshold", type=float, default=0.564, help="AlphaMissense false-negative cutoff (default: 0.564)")
+    parser.add_argument("--bootstrap-iterations", type=int, default=2000)
     args = parser.parse_args(argv)
     if args.compare:
         pairs = dict(item.split("=", 1) for item in args.compare)
         compare_models({model: Path(path) for model, path in pairs.items()}, args.comparison_output)
+        return 0
+    if args.structure_features:
+        rows = load_structure_features(args.structure_features)
+        metrics = calculate_structure_only_metrics(
+            rows,
+            alphamissense_threshold=args.alphamissense_threshold,
+            bootstrap_iterations=args.bootstrap_iterations,
+        )
+        args.structure_report.parent.mkdir(parents=True, exist_ok=True)
+        (args.structure_report.parent / "structure_only_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        write_structure_only_report(metrics, args.structure_report)
+        print(f"wrote {args.structure_report} and {args.structure_report.parent / 'structure_only_metrics.json'}")
         return 0
     targets = load_gold(args.gold)
     if args.dry_run:
