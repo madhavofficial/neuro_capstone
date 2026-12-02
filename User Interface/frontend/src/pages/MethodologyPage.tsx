@@ -1,259 +1,104 @@
-import {
-  ArrowRight,
-  Database,
-  FlaskConical,
-  GitBranch,
-  Search,
-  ShieldCheck,
-} from 'lucide-react';
+const STAGES = [
+  {
+    step: '01',
+    name: 'Structure resolution',
+    sources: 'AlphaFold DB · UniProt',
+    summary:
+      'Resolves the gene symbol to its canonical UniProt accession, downloads the AlphaFold wild-type coordinates, and verifies that the stated wild-type residue matches the structure at the requested position.',
+  },
+  {
+    step: '02',
+    name: 'Biophysical & stability audit',
+    sources: 'BioPython · ThermoMPNN',
+    summary:
+      'Computes wild-type solvent accessibility (SASA), AlphaFold pLDDT confidence, residue property deltas (volume, hydrophobicity, charge), local interaction counts, and monomer folding ΔΔG via ThermoMPNN.',
+  },
+  {
+    step: '03',
+    name: 'Clinical & gene context',
+    sources: 'ClinVar · AlphaMissense · dbSNP · ClinGen · LOVD · Open Targets · Ensembl',
+    summary:
+      'Queries variant-level pathogenicity registries separately from gene-level disease associations, preserving the distinction so gene-level data is never presented as variant proof.',
+  },
+  {
+    step: '04',
+    name: 'Literature retrieval & synthesis',
+    sources: 'PubMed / LitVar · BioBERT FAISS · Cross-encoder · Grounded LLM',
+    summary:
+      'Retrieves candidate passages, reranks them with a cross-encoder, applies a confidence gate to detect literature gaps, and generates a synthesis whose PMID citations are verified server-side against the retrieved set.',
+  },
+];
 
-const stages = [
-  {
-    number: '01',
-    icon: Database,
-    title: 'Structure & Variant Resolution',
-    short: 'Resolve',
-    description:
-      'Target sequences and canonical coordinates are retrieved. The system prioritizes high-confidence baseline models and performs in silico mutagenesis to construct the variant geometry.',
-  },
-  {
-    number: '02',
-    icon: FlaskConical,
-    title: 'Physics & Structural Audit',
-    short: 'Audit',
-    description:
-      'Geometric and chemical perturbations are evaluated through structural measurements including SASA, residue volume, charge, and hydrophobicity.',
-  },
-  {
-    number: '03',
-    icon: ShieldCheck,
-    title: 'Biomedical Context Verification',
-    short: 'Verify',
-    description:
-      'The baseline status of the gene and variant is checked against established biomedical sources and pathogenicity registries.',
-  },
-  {
-    number: '04',
-    icon: Search,
-    title: 'Literature Retrieval',
-    short: 'Retrieve',
-    description:
-      'Relevant biomedical literature is retrieved from the available evidence pipeline, with contextual ranking used to surface potentially useful literature chunks.',
-  },
+const GATES = [
+  ['SUCCESS', 'Retrieved literature cleared the cross-encoder threshold alongside structural and clinical layers.'],
+  ['STRUCTURAL_DISCOVERY_VUS', 'Structural heuristics and clinical context are present, but no literature was retrieved. Labelled as a hypothesis.'],
+  ['PREDICTED_PATHOGENIC_VUS', 'Strong destabilising physics (ThermoMPNN ΔΔG ≥ +1.0 kcal/mol) without clinical or literature confirmation.'],
+  ['LOW_CONFIDENCE', 'Retrieved passages fell below threshold or supporting layers were incomplete.'],
 ];
 
 export default function MethodologyPage() {
   return (
-    <div className="space-y-12 pb-8">
-
-      {/* PAGE HEADER */}
-      <section className="max-w-4xl">
-        <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-teal-100 bg-teal-50 px-3 py-1.5">
-          <span className="h-1.5 w-1.5 rounded-full bg-teal-600" />
-          <span className="text-[9px] font-semibold uppercase tracking-[0.16em] text-teal-700">
-            System architecture
-          </span>
-        </div>
-
-        <h1 className="text-4xl font-semibold tracking-[-0.035em] text-ink sm:text-5xl">
-          Hybrid-Audit
-          <span className="block text-teal-700">
-            methodology.
-          </span>
+    <div className="mx-auto max-w-[860px] space-y-12 py-4">
+      <header className="space-y-3 border-b-2 border-ink pb-6">
+        <p className="kicker">Methodology</p>
+        <h1 className="font-serif text-[34px] font-medium leading-tight tracking-[-0.02em] text-ink">
+          Separating deterministic evidence from model synthesis.
         </h1>
-
-        <p className="mt-5 max-w-3xl text-sm leading-7 text-slate-500 sm:text-base">
-          The framework addresses the structure–function gap in
-          computational biomedical prediction by separating deterministic
-          structural analysis from contextual biomedical evidence.
+        <p className="max-w-[64ch] text-[15px] leading-relaxed text-ink-subtle">
+          Each variant dossier runs four independent stages and passes through an explicit confidence gate before
+          producing a classification. When literature is absent, the interface marks the call as a hypothesis rather
+          than a supported conclusion.
         </p>
-      </section>
+      </header>
 
-      {/* PIPELINE */}
-      <section>
-        <div className="mb-6 flex items-end justify-between gap-4">
-          <div>
-            <p className="eyebrow">Pipeline architecture</p>
-            <h2 className="mt-1 text-xl font-semibold tracking-tight text-ink">
-              Four evidence layers
-            </h2>
-          </div>
-
-          <span className="hidden text-[9px] font-medium uppercase tracking-[0.12em] text-slate-400 sm:block">
-            Resolve → Audit → Verify → Retrieve
-          </span>
-        </div>
-
-        {/* desktop connector */}
-        <div className="relative hidden lg:block">
-          <div className="absolute left-[8%] right-[8%] top-14 h-px bg-slate-200" />
-
-          <div className="grid grid-cols-4 gap-4">
-            {stages.map((stage) => {
-              const Icon = stage.icon;
-
-              return (
-                <article
-                  key={stage.number}
-                  className="group relative rounded-2xl border border-slate-200 bg-white p-5 shadow-soft transition-all duration-200 hover:-translate-y-1 hover:border-teal-200 hover:shadow-lg"
-                >
-                  <div className="relative z-10 mb-7 flex items-center justify-between">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-teal-100 bg-teal-50">
-                      <Icon className="h-4 w-4 text-teal-700" />
-                    </div>
-
-                    <span className="font-mono text-[10px] font-medium text-slate-300">
-                      {stage.number}
-                    </span>
-                  </div>
-
-                  <p className="text-[9px] font-semibold uppercase tracking-[0.14em] text-teal-700">
-                    {stage.short}
-                  </p>
-
-                  <h3 className="mt-2 text-sm font-semibold leading-5 text-ink">
-                    {stage.title}
-                  </h3>
-
-                  <p className="mt-3 text-xs leading-5 text-slate-500">
-                    {stage.description}
-                  </p>
-                </article>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* mobile/tablet */}
-        <div className="grid gap-4 lg:hidden">
-          {stages.map((stage, index) => {
-            const Icon = stage.icon;
-
-            return (
-              <article
-                key={stage.number}
-                className="relative rounded-2xl border border-slate-200 bg-white p-5 shadow-soft"
-              >
-                <div className="flex gap-4">
-                  <div className="flex shrink-0 flex-col items-center">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-teal-50">
-                      <Icon className="h-4 w-4 text-teal-700" />
-                    </div>
-
-                    {index < stages.length - 1 && (
-                      <div className="mt-2 h-full min-h-8 w-px bg-slate-200" />
-                    )}
-                  </div>
-
-                  <div className="pb-2">
-                    <div className="flex items-center gap-3">
-                      <span className="font-mono text-[10px] text-slate-300">
-                        {stage.number}
-                      </span>
-
-                      <span className="text-[9px] font-semibold uppercase tracking-[0.14em] text-teal-700">
-                        {stage.short}
-                      </span>
-                    </div>
-
-                    <h3 className="mt-2 text-sm font-semibold text-ink">
-                      {stage.title}
-                    </h3>
-
-                    <p className="mt-2 text-xs leading-5 text-slate-500">
-                      {stage.description}
-                    </p>
-                  </div>
+      <section className="space-y-4">
+        <h2 className="font-serif text-[22px] font-medium text-ink">Pipeline stages</h2>
+        <ol className="divide-y divide-line border-y border-line">
+          {STAGES.map((stage) => (
+            <li key={stage.step} className="grid gap-3 py-5 sm:grid-cols-[3rem_minmax(0,1fr)]">
+              <span className="font-mono text-[12px] text-ink-faint pt-1">{stage.step}</span>
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h3 className="font-serif text-[18px] font-medium text-ink">{stage.name}</h3>
+                  <span className="font-mono text-[11.5px] text-ink-faint">{stage.sources}</span>
                 </div>
-              </article>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* PRINCIPLE */}
-      <section className="grid gap-5 lg:grid-cols-[0.8fr_1.2fr]">
-
-        <div className="rounded-2xl bg-ink p-7 text-white shadow-soft">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/10">
-            <GitBranch className="h-5 w-5 text-teal-300" />
-          </div>
-
-          <p className="mt-8 text-[9px] font-semibold uppercase tracking-[0.16em] text-teal-300">
-            Design principle
-          </p>
-
-          <h2 className="mt-2 text-2xl font-semibold tracking-tight">
-            Separate evidence from inference.
-          </h2>
-
-          <p className="mt-4 text-sm leading-6 text-slate-300">
-            The interface is designed as an evidence viewer. Returned
-            backend objects are displayed without inventing unsupported
-            scientific conclusions.
-          </p>
-        </div>
-
-        <div className="rounded-2xl border border-slate-200 bg-white p-7 shadow-soft">
-          <p className="eyebrow">Execution model</p>
-
-          <div className="mt-6 space-y-5">
-            {[
-              ['Input', 'Gene symbol + missense variant'],
-              ['Processing', 'Structure, physics, context and literature'],
-              ['Output', 'Structured evidence returned by the pipeline'],
-            ].map(([label, value], index) => (
-              <div
-                key={label}
-                className="flex items-start gap-4"
-              >
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 font-mono text-[9px] font-semibold text-slate-500">
-                  0{index + 1}
-                </div>
-
-                <div>
-                  <p className="text-xs font-semibold text-ink">
-                    {label}
-                  </p>
-
-                  <p className="mt-1 text-xs leading-5 text-slate-500">
-                    {value}
-                  </p>
-                </div>
-
-                {index < 2 && (
-                  <ArrowRight className="ml-auto mt-1 hidden h-3.5 w-3.5 text-slate-300 sm:block" />
-                )}
+                <p className="text-[14px] leading-relaxed text-ink-muted">{stage.summary}</p>
               </div>
-            ))}
-          </div>
-        </div>
+            </li>
+          ))}
+        </ol>
       </section>
 
-      {/* LIMITATIONS */}
-      <section className="rounded-2xl border border-amber-200 bg-amber-50/60 p-6 sm:p-7">
-        <div className="flex items-start gap-4">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white">
-            <ShieldCheck className="h-4 w-4 text-amber-700" />
-          </div>
+      <section className="space-y-4">
+        <h2 className="font-serif text-[22px] font-medium text-ink">Confidence gate statuses</h2>
+        <table className="w-full border-collapse border-y border-line text-left text-[13.5px]">
+          <thead className="border-b border-line text-[11.5px] font-mono uppercase tracking-[0.06em] text-ink-faint">
+            <tr>
+              <th className="py-2.5 pr-4 font-medium">Status</th>
+              <th className="py-2.5 font-medium">Meaning</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {GATES.map(([code, meaning]) => (
+              <tr key={code}>
+                <td className="py-3 pr-4 align-top font-mono text-[12.5px] font-medium text-ink whitespace-nowrap">
+                  {code}
+                </td>
+                <td className="py-3 text-ink-muted">{meaning}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
 
-          <div>
-            <p className="text-[9px] font-semibold uppercase tracking-[0.15em] text-amber-700">
-              Development status
-            </p>
-
-            <h3 className="mt-1 text-sm font-semibold text-amber-950">
-              Current runtime boundaries
-            </h3>
-
-            <p className="mt-2 max-w-4xl text-xs leading-6 text-amber-900/75">
-              The interface displays information explicitly returned by
-              the active backend execution. Planned conceptual layers
-              that are not currently integrated into the runtime are
-              intentionally not presented as completed results.
-            </p>
-          </div>
-        </div>
+      <section className="border-l-2 border-ink bg-tint/60 px-5 py-4 space-y-1.5">
+        <h2 className="kicker text-ink">Scope & guardrails</h2>
+        <p className="text-[13.5px] leading-relaxed text-ink-muted">
+          Amino-acid property deltas (volume, hydrophobicity, charge) are reference-table heuristics computed on the
+          wild-type AlphaFold model, not mutant energy minimisations. Only ThermoMPNN monomer ΔΔG (positive =
+          destabilising) is used as a folding-stability predictor. Every PMID rendered as a link is verified against
+          the retrieved evidence list returned by the API.
+        </p>
       </section>
     </div>
   );
