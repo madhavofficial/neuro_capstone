@@ -5,7 +5,7 @@ import { buildReport, fixed, plddtBand, signed } from '../../lib/report';
 import ProteinViewer from '../ProteinViewer';
 import SequenceTrack from '../SequenceTrack';
 import { Bar, Empty, Ext, Stars } from '../ui';
-import { CitedText, PmidLink } from './Citations';
+import { CitedText } from './Citations';
 import { DeltaBar } from './Gauges';
 import Inspector, { type InspectorSection } from './Inspector';
 import VerdictBand from './VerdictBand';
@@ -45,11 +45,6 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
                 index="01"
                 id="sec-synthesis"
                 title="Clinical & mechanistic synthesis"
-                action={
-                  reasoning.narrative
-                    ? { label: 'Full reasoning', onClick: () => setInspector('interpretation') }
-                    : undefined
-                }
               />
 
               {/* Editorial serif lead-in */}
@@ -82,37 +77,26 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
               {/* Grounded synthesis prose directly on the dossier */}
               {narrativeParagraphs.length > 0 && (
                 <div className="space-y-3.5 text-[14.5px] leading-[1.7] text-ink-muted">
-                  {narrativeParagraphs.slice(0, 2).map((para, i) => (
+                  <h3 className="kicker text-ink-subtle">Grounded synthesis</h3>
+                  {narrativeParagraphs.map((para, i) => (
                     <p key={i}>
                       <CitedText text={para.trim()} retrieved={retrievedPmids} />
                     </p>
                   ))}
-                  {narrativeParagraphs.length > 2 && (
-                    <button
-                      type="button"
-                      onClick={() => setInspector('interpretation')}
-                      className="link text-[13px] font-medium"
-                    >
-                      Read remaining {narrativeParagraphs.length - 2} paragraph{narrativeParagraphs.length - 2 === 1 ? '' : 's'}
-                    </button>
-                  )}
                 </div>
               )}
 
-              {/* Experimental highlights as compact bibliography entries */}
-              {reasoning.highlights.length > 0 && (
-                <div className="space-y-2.5 pt-1">
-                  <h3 className="kicker">Cited experimental models</h3>
-                  <ul className="divide-y divide-line border-y border-line">
-                    {reasoning.highlights.map((h, i) => (
-                      <li key={i} className="grid gap-1 py-2.5 sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
-                        <div className="min-w-0">
-                          <span className="text-[13.5px] font-semibold text-ink">{h.system}</span>
-                          <p className="mt-0.5 text-[13px] leading-snug text-ink-muted">{h.finding}</p>
-                        </div>
-                        <div className="shrink-0 pt-0.5">
-                          <PmidLink pmid={h.pmid} retrieved={retrievedPmids} />
-                        </div>
+              {reasoning.phenotypes.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="kicker">Associated phenotypes</h3>
+                  <ul className="flex flex-wrap gap-2">
+                    {reasoning.phenotypes.map((phenotype) => (
+                      <li
+                        key={phenotype.disease}
+                        className="rounded-md border border-line bg-canvas/50 px-2.5 py-1 text-[12.5px] text-ink-muted"
+                      >
+                        {phenotype.disease}
+                        {phenotype.confidence ? ` · ${phenotype.confidence}` : ''}
                       </li>
                     ))}
                   </ul>
@@ -271,7 +255,6 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
                     pdbContent={data.pdb_content}
                     variant={report.variant}
                     height={295}
-                    compact
                   />
 
                   <div className="space-y-1.5">
@@ -362,7 +345,6 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
         report={report}
         pdbContent={data.pdb_content ?? null}
         section={inspector}
-        onSelect={setInspector}
         onClose={() => setInspector(null)}
       />
     </>

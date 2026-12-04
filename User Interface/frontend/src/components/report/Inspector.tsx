@@ -5,30 +5,26 @@ import { fixed, plddtBand, signed } from '../../lib/report';
 import ProteinViewer from '../ProteinViewer';
 import SequenceTrack from '../SequenceTrack';
 import { Bar, Empty, Ext, LEAN_STYLE, LeanDot, Stars, Stat } from '../ui';
-import { CitedText, PmidLink } from './Citations';
 
 export type InspectorSection =
   | 'structure'
   | 'clinical'
   | 'biophysics'
   | 'literature'
-  | 'interpretation'
   | 'provenance';
 
-const SECTIONS: { id: InspectorSection; label: string }[] = [
-  { id: 'structure', label: 'Structure' },
-  { id: 'clinical', label: 'Clinical' },
-  { id: 'biophysics', label: 'Biophysics' },
-  { id: 'literature', label: 'Literature' },
-  { id: 'interpretation', label: 'Reasoning' },
-  { id: 'provenance', label: 'Provenance' },
-];
+const SECTION_TITLES: Record<InspectorSection, string> = {
+  structure: 'Structure',
+  clinical: 'Clinical context',
+  biophysics: 'Stability audit',
+  literature: 'Retrieved literature',
+  provenance: 'Run provenance',
+};
 
 interface InspectorProps {
   report: Report;
   pdbContent: string | null;
   section: InspectorSection | null;
-  onSelect: (section: InspectorSection) => void;
   onClose: () => void;
 }
 
@@ -36,13 +32,13 @@ export default function Inspector({
   report,
   pdbContent,
   section,
-  onSelect,
   onClose,
 }: InspectorProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const open = section !== null;
+  const sectionTitle = section ? SECTION_TITLES[section] : '';
 
   // Sync open state with native <dialog>.showModal() / close()
   useEffect(() => {
@@ -116,7 +112,7 @@ export default function Inspector({
       <header className="shrink-0 border-b border-line bg-canvas px-6 pt-5">
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
-            <p className="kicker">Evidence inspector</p>
+            <p className="kicker">{sectionTitle}</p>
             <h1 id={titleId} className="mt-0.5 truncate font-serif text-[22px] font-medium tracking-[-0.015em] text-ink">
               {report.gene}{' '}
               <span className="font-mono text-[18px] font-medium text-ink-muted">{report.variant}</span>
@@ -132,28 +128,6 @@ export default function Inspector({
             <X className="h-4 w-4" />
           </button>
         </div>
-
-        {/* Section switcher */}
-        <nav aria-label="Inspector sections" className="-mb-px mt-4 flex gap-1 overflow-x-auto">
-          {SECTIONS.map((item) => {
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={active ? 'page' : undefined}
-                onClick={() => onSelect(item.id)}
-                className={`shrink-0 border-b-2 px-3 py-2 text-[13px] font-medium transition-colors ${
-                  active
-                    ? 'border-ink text-ink'
-                    : 'border-transparent text-ink-subtle hover:text-ink'
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
       </header>
 
       {/* Body */}
@@ -164,7 +138,6 @@ export default function Inspector({
         {section === 'clinical' && <ClinicalDetail report={report} />}
         {section === 'biophysics' && <BiophysicsDetail report={report} />}
         {section === 'literature' && <LiteratureDetail report={report} />}
-        {section === 'interpretation' && <InterpretationDetail report={report} />}
         {section === 'provenance' && <ProvenanceDetail report={report} />}
       </div>
     </dialog>
@@ -446,9 +419,18 @@ function BiophysicsDetail({ report }: { report: Report }) {
               </tbody>
             </table>
           </div>
-          <p className="text-[12.5px] text-ink-subtle">
-            Residue property changes are computed from reference tables against the wild-type AlphaFold model and are descriptive heuristics rather than a mutant relaxation.
-          </p>
+          <div className="rounded-lg border border-line bg-canvas/50 p-4">
+            <h3 className="text-[13px] font-semibold text-ink">What these changes may indicate</h3>
+            <ul className="mt-2 space-y-1.5 text-[13px] leading-relaxed text-ink-muted">
+              {physics.rows.map((row) => {
+                const interpretation = interpretPropertyDelta(row.label, row.delta);
+                return interpretation ? <li key={row.label}>{interpretation}</li> : null;
+              })}
+            </ul>
+            <p className="mt-3 text-[12px] leading-relaxed text-ink-subtle">
+              These are residue-property estimates, not measurements from a relaxed mutant structure. Their structural effect depends on the local environment and is not, by itself, a folding-stability result.
+            </p>
+          </div>
         </section>
       )}
 
@@ -490,6 +472,31 @@ function BiophysicsDetail({ report }: { report: Report }) {
       )}
     </div>
   );
+}
+
+function interpretPropertyDelta(label: string, delta: number | null): string | null {
+  if (delta === null) return null;
+  const magnitude = fixed(Math.abs(delta));
+
+  if (label === 'Side-chain volume') {
+    if (delta > 0) return `Side-chain volume increases by ${magnitude} Å³, which may increase local steric demand or alter packing.`;
+    if (delta < 0) return `Side-chain volume decreases by ${magnitude} Å³, which may reduce packing or leave more local space.`;
+    return 'Side-chain volume is unchanged.';
+  }
+
+  if (label === 'Hydrophobicity') {
+    if (delta > 0) return `Hydrophobicity increases by ${magnitude} on the reported scale, which may change local nonpolar packing or solvent interactions.`;
+    if (delta < 0) return `Hydrophobicity decreases by ${magnitude} on the reported scale, which may change local polarity and solvent interactions.`;
+    return 'Hydrophobicity is unchanged.';
+  }
+
+  if (label === 'Charge') {
+    if (delta > 0) return `The estimated charge shifts by ${magnitude} toward a more positive value.`;
+    if (delta < 0) return `The estimated charge shifts by ${magnitude} toward a more negative value.`;
+    return 'The estimated charge is unchanged.';
+  }
+
+  return null;
 }
 
 function LiteratureDetail({ report }: { report: Report }) {
@@ -534,93 +541,6 @@ function LiteratureDetail({ report }: { report: Report }) {
           </li>
         ))}
       </ol>
-    </div>
-  );
-}
-
-function InterpretationDetail({ report }: { report: Report }) {
-  const { reasoning, retrievedPmids } = report;
-  const hasAny =
-    reasoning.narrative ||
-    reasoning.mechanism ||
-    reasoning.phenotypes.length > 0 ||
-    reasoning.highlights.length > 0;
-
-  if (!hasAny) {
-    return <Empty>No synthesis narrative was returned for this run.</Empty>;
-  }
-
-  return (
-    <div className="space-y-6">
-      {reasoning.mechanism && (
-        <section className="rounded-lg border border-line bg-canvas/50 p-4 space-y-2">
-          <p className="label">Proposed molecular mechanism</p>
-          <h2 className="text-[15px] font-semibold text-ink">{reasoning.mechanism.title}</h2>
-          {reasoning.mechanism.rationale && (
-            <p className="text-[13.5px] leading-relaxed text-ink-muted">{reasoning.mechanism.rationale}</p>
-          )}
-          {reasoning.mechanism.motif && (
-            <p className="text-[12.5px] text-ink-subtle">
-              Affected region: <span className="font-mono font-medium text-ink">{reasoning.mechanism.motif}</span>
-            </p>
-          )}
-        </section>
-      )}
-
-      {reasoning.narrative && (
-        <section className="space-y-3">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-[14px] font-semibold text-ink">Grounded synthesis</h2>
-            {reasoning.confidence && (
-              <span className="text-[12px] text-ink-subtle">{reasoning.confidence}</span>
-            )}
-          </div>
-          <div className="space-y-3.5 text-[14px] leading-relaxed text-ink-muted">
-            {reasoning.narrative.split(/\n{2,}/).map((para, i) => (
-              <p key={i}>
-                <CitedText text={para.trim()} retrieved={retrievedPmids} />
-              </p>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {reasoning.highlights.length > 0 && (
-        <section className="space-y-2.5">
-          <h2 className="text-[14px] font-semibold text-ink">Experimental findings cited</h2>
-          <ul className="divide-y divide-line rounded-lg border border-line">
-            {reasoning.highlights.map((h, i) => (
-              <li key={i} className="p-3.5 space-y-1">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-[13px] font-semibold text-ink">{h.system}</span>
-                  <PmidLink pmid={h.pmid} retrieved={retrievedPmids} />
-                </div>
-                <p className="text-[13px] leading-relaxed text-ink-muted">{h.finding}</p>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {reasoning.phenotypes.length > 0 && (
-        <section className="space-y-2.5">
-          <h2 className="text-[14px] font-semibold text-ink">Associated phenotypes</h2>
-          <ul className="divide-y divide-line rounded-lg border border-line text-[13px]">
-            {reasoning.phenotypes.map((p, i) => (
-              <li key={i} className="flex items-baseline justify-between gap-3 px-4 py-2.5">
-                <span className="font-medium text-ink">{p.disease}</span>
-                {p.confidence && <span className="text-[12px] text-ink-subtle">{p.confidence}</span>}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {reasoning.model && (
-        <p className="border-t border-line pt-4 text-[12px] text-ink-faint">
-          Generated with <span className="font-mono">{reasoning.model}</span>. Citations are verified against the retrieved passage list.
-        </p>
-      )}
     </div>
   );
 }

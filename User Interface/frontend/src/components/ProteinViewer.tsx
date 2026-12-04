@@ -7,7 +7,6 @@ interface ProteinViewerProps {
   pdbContent: string;
   variant: string;
   height?: number;
-  compact?: boolean;
 }
 
 // AlphaFold DB confidence palette, read from the B-factor column.
@@ -20,7 +19,7 @@ const PLDDT_BANDS = [
 
 const plddtColor = (b: number) => PLDDT_BANDS.find((band) => b >= band.min)!.color;
 
-export default function ProteinViewer({ pdbContent, variant, height = 360, compact = false }: ProteinViewerProps) {
+export default function ProteinViewer({ pdbContent, variant, height = 360 }: ProteinViewerProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<any>(null);
   const [ready, setReady] = useState(false);
@@ -141,11 +140,9 @@ export default function ProteinViewer({ pdbContent, variant, height = 360, compa
           <IconButton label="Reset view" onClick={resetView}>
             <Maximize className="h-3.5 w-3.5" />
           </IconButton>
-          {!compact && (
-            <IconButton label={spinning ? 'Stop rotation' : 'Rotate'} onClick={() => setSpinning((s) => !s)}>
-              {spinning ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-            </IconButton>
-          )}
+          <IconButton label={spinning ? 'Stop rotation' : 'Rotate'} onClick={() => setSpinning((s) => !s)}>
+            {spinning ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+          </IconButton>
         </div>
       </div>
 

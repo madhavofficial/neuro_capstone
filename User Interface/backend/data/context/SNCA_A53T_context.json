@@ -7,16 +7,17 @@
         "verdict": "Pathogenic"
     },
     "clinvar": {
-        "accession": "VCV000014007.12",
+        "accession": "VCV000014007.14",
         "variation_id": "14007",
         "clinical_significance": "Pathogenic",
         "review_status": "criteria provided, multiple submitters, no conflicts",
         "conditions": [
-            "Autosomal dominant Parkinson disease 1",
+            "SNCA-related disorder",
             "Lewy body dementia",
             "Autosomal dominant Parkinson disease 1",
+            "Lewy body dementia",
             "Autosomal dominant Parkinson disease 4",
-            "Lewy body dementia",
+            "Autosomal dominant Parkinson disease 1",
             "not provided",
             "Autosomal dominant Parkinson disease 4"
         ],
@@ -29,7 +30,7 @@
         "source": "LOVD",
         "database_coverage": true,
         "search_term": "p.Ala53Thr",
-        "variants_found": 33,
+        "variants_found": 34,
         "clinical_relevance": "Variant documented in LOVD",
         "first_variant": {
             "symbol": "SNCA",
@@ -120,6 +121,18 @@
                         {
                             "@id": "http://reg.genome.network/allele/CA257068",
                             "hgvs": "NM_000345.4:c.157G>A"
+                        },
+                        {
+                            "@id": "http://reg.genome.network/allele/CA3352761680",
+                            "hgvs": "NM_000345.4:c.157_159delinsACT"
+                        },
+                        {
+                            "@id": "http://reg.genome.network/allele/CA3352761686",
+                            "hgvs": "NM_000345.4:c.157_159delinsACC"
+                        },
+                        {
+                            "@id": "http://reg.genome.network/allele/CA3352761687",
+                            "hgvs": "NM_000345.4:c.157_159delinsACG"
                         }
                     ],
                     "referenceSequence": "http://reg.genome.network/refseq/RS146890"
@@ -162,7 +175,7 @@
             "SNCA:p.Ala53Thr",
             "chr4:g.89828149G>A"
         ],
-        "litvar_publications": 4909,
+        "litvar_publications": 4944,
         "ensembl_variant_phenotypes": 4,
         "uniprot_variant_annotations": 1,
         "sources_with_hits": [
@@ -173,39 +186,60 @@
     },
     "gene_level_context": {
         "recall_layer_ensembl": {
-            "total_associations": 0,
-            "top_diseases": []
+            "total_associations": 300,
+            "top_diseases": [
+                {
+                    "disease": "Parkinson Disease, Dominant",
+                    "count": 91
+                },
+                {
+                    "disease": "Lewy body dementia",
+                    "count": 65
+                },
+                {
+                    "disease": "ClinVar: phenotype not specified",
+                    "count": 54
+                },
+                {
+                    "disease": "Parkinson's disease",
+                    "count": 22
+                },
+                {
+                    "disease": "Parkinson disease",
+                    "count": 12
+                }
+            ]
         },
         "precision_layer_opentargets": {
             "total_validated": 25,
             "top_diseases": [
                 {
-                    "disease": "Hereditary late-onset Parkinson disease",
-                    "overall_score": 0.7878
+                    "disease": "late-onset Parkinson disease",
+                    "overall_score": 0.7894
                 },
                 {
-                    "disease": "Young adult-onset Parkinsonism",
+                    "disease": "young-onset Parkinson disease",
                     "overall_score": 0.7729
+                },
+                {
+                    "disease": "Parkinson disease",
+                    "overall_score": 0.7581
                 },
                 {
                     "disease": "Lewy body dementia",
                     "overall_score": 0.7416
                 },
                 {
-                    "disease": "Parkinson disease",
-                    "overall_score": 0.7107
-                },
-                {
                     "disease": "AL amyloidosis",
-                    "overall_score": 0.462
+                    "overall_score": 0.4631
                 }
             ]
         }
     },
     "evidence_summary": {
-        "gene_ensembl_associations": 0,
+        "gene_ensembl_associations": 300,
         "gene_opentargets_validated": 25,
-        "variant_literature_count": 4909,
+        "variant_literature_count": 4944,
         "variant_uniprot_annotations": 1,
         "variant_ensembl_phenotypes": 4,
         "variant_in_clinvar": true,
