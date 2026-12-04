@@ -22,6 +22,9 @@ import warnings
 # Suppress Biopython warnings
 warnings.filterwarnings('ignore')
 
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_ANALYSIS_DIR = os.path.join(PROJECT_ROOT, "data", "analysis")
+
 
 def _as_float_or_none(x):
     try:
@@ -90,7 +93,7 @@ def _print_comparison_table(comparison_view: dict, *, title: str | None = None):
     print(line("="))
 
 
-def _default_physics_json_path(pdb_path: str, variant_code: str, out_dir: str = "data/analysis") -> str:
+def _default_physics_json_path(pdb_path: str, variant_code: str, out_dir: str = DEFAULT_ANALYSIS_DIR) -> str:
     base_name = os.path.basename(pdb_path).replace(".pdb", "")
     os.makedirs(out_dir, exist_ok=True)
     return os.path.join(out_dir, f"{base_name}_{variant_code}_physics.json")
@@ -1131,8 +1134,8 @@ if __name__ == "__main__":
     parser.add_argument("--chain", help="Chain ID (single-structure mode; default: first chain)", default=None)
     parser.add_argument(
         "--analysis-out-dir",
-        help="Directory to save JSON output (default: data/analysis)",
-        default="data/analysis",
+        help="Directory to save JSON output (default: <project_root>/data/analysis)",
+        default=DEFAULT_ANALYSIS_DIR,
     )
     parser.add_argument("--out", help="Output JSON path (default: <variant>_analysis.json)", default=None)
     parser.add_argument("--no-table", action="store_true", help="Do not print side-by-side comparison table")

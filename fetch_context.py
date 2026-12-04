@@ -8,6 +8,7 @@ import os
 import argparse
 import sys
 import re
+import threading
 import time
 
 logger = logging.getLogger(__name__)
@@ -15,9 +16,9 @@ logger = logging.getLogger(__name__)
 # ==========================================
 # ️ CONFIGURATION
 # ==========================================
-DATA_DIR = "data/context"
-if not os.path.exists(DATA_DIR):
-    os.makedirs(DATA_DIR)
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(PROJECT_ROOT, "data", "context")
+os.makedirs(DATA_DIR, exist_ok=True)
     
 # APIs
 ENSEMBL_URL = "https://rest.ensembl.org/phenotype/gene/human/"
@@ -34,6 +35,7 @@ CLINVAR_ESUMMARY = NCBI_EUTILS_BASE + "esummary.fcgi"
 LOVD_SHARED_API = "https://databases.lovd.nl/shared/api/rest.php/variants"
 LOVD_TIMEOUT = 15
 LOVD_DOWN_COOLDOWN_SECONDS = 300.0
+_LOVD_LOCK = threading.Lock()
 _lovd_host_down_until: float = 0.0
 CLINGEN_ALLELE_REGISTRY = "https://reg.genome.network/allele"  # Proper endpoint from docs
 NCBI_VARIATION_API = "https://api.ncbi.nlm.nih.gov/variation/v0/"  # Variation Services API v0.1.10
@@ -566,7 +568,8 @@ def get_clinvar_direct(gene: str, variant_code: str, *, uniprot_id: str | None =
 def _reset_lovd_host_state() -> None:
     """Reset cached LOVD host reachability state (primarily for tests)."""
     global _lovd_host_down_until
-    _lovd_host_down_until = 0.0
+    with _LOVD_LOCK:
+        _lovd_host_down_until = 0.0
 
 
 def get_lovd_variants(gene: str, variant_code: str):
@@ -601,7 +604,8 @@ def get_lovd_variants(gene: str, variant_code: str):
         f"{old_aa}{pos}{new_aa}",
     ]
 
-    host_known_down = time.monotonic() < _lovd_host_down_until
+    with _LOVD_LOCK:
+        host_known_down = time.monotonic() < _lovd_host_down_until
     any_host_response = False
     timeout_or_connection_failures = 0
 
@@ -626,7 +630,8 @@ def get_lovd_variants(gene: str, variant_code: str):
             print(f"      [WARN] LOVD query failed for '{term}': {e}")
             timeout_or_connection_failures += 1
             if host_known_down:
-                _lovd_host_down_until = time.monotonic() + LOVD_DOWN_COOLDOWN_SECONDS
+                with _LOVD_LOCK:
+                    _lovd_host_down_until = time.monotonic() + LOVD_DOWN_COOLDOWN_SECONDS
                 print(
                     f"      [WARN] LOVD host is still unreachable; skipping remaining search terms for {gene} {variant_code}"
                 )
@@ -640,7 +645,8 @@ def get_lovd_variants(gene: str, variant_code: str):
         # Host responded — clear any cached down state.
         any_host_response = True
         host_known_down = False
-        _lovd_host_down_until = 0.0
+        with _LOVD_LOCK:
+            _lovd_host_down_until = 0.0
 
         if resp.status_code == 200:
             try:
@@ -673,7 +679,8 @@ def get_lovd_variants(gene: str, variant_code: str):
                 continue
 
     if not any_host_response and timeout_or_connection_failures == len(search_terms):
-        _lovd_host_down_until = time.monotonic() + LOVD_DOWN_COOLDOWN_SECONDS
+        with _LOVD_LOCK:
+            _lovd_host_down_until = time.monotonic() + LOVD_DOWN_COOLDOWN_SECONDS
 
     print(f"      [INFO]  No LOVD records found for {gene} {variant_code}")
     return None

@@ -61,9 +61,11 @@ def canonical_target_id(gene: str, variant: str) -> str:
 
 
 # ── General configuration ──────────────────────────────────────────────────────
+PROJECT_ROOT           = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR               = os.path.join(PROJECT_ROOT, "data")
 CONFIDENCE_THRESHOLD   = 0.7
 MAX_CHUNKS_PER_PMID    = 2
-OUTPUT_PATH            = "data/context_payload.json"
+OUTPUT_PATH            = os.path.join(DATA_DIR, "context_payload.json")
 
 # ── Confidence-matrix value constants ─────────────────────────────────────────
 # physics_engine

@@ -180,7 +180,7 @@ def phase_4_assemble_payload(
     query: str,
     ranked_results: List[Dict[str, Any]],
     confidence_threshold: float = 0.7,
-    output_path: str = "data/context_payload.json",
+    output_path: Optional[str] = None,
     physics_vector: Optional[Dict[str, Any]] = None,
     rag_status: str = "NULL_RESULTS",
     clinical_context: Optional[Dict[str, Any]] = None,
@@ -215,11 +215,13 @@ def phase_4_assemble_payload(
     try:
         import assemble_payload
 
+        resolved_output_path = output_path if output_path is not None else assemble_payload.OUTPUT_PATH
+
         payload = assemble_payload.run(
             query=query,
             ranked_results=ranked_results,
             confidence_threshold=confidence_threshold,
-            output_path=output_path,
+            output_path=resolved_output_path,
             physics_vector=physics_vector,
             rag_status=rag_status,
             clinical_context=clinical_context,
@@ -346,6 +348,7 @@ def run_full_pipeline(
     logger.info("=" * 70)
 
     try:
+        from assemble_payload import DATA_DIR as _PROJECT_DATA_DIR
         import vector_engine as _ve
 
         target_id = _ve._safe_target_id(gene, variant)
@@ -355,7 +358,7 @@ def run_full_pipeline(
                 corpus_path = phase_1_fetch_literature(gene, variant, clinical_context=clinical_context)
             else:
                 logger.info("[SKIP]  Skipping Phase 1")
-                corpus_path = os.path.join("data", "literature", f"{target_id}_corpus.json")
+                corpus_path = os.path.join(_PROJECT_DATA_DIR, "literature", f"{target_id}_corpus.json")
 
             # Phase 2: Process Literature
             if 2 not in skip_phases:
@@ -387,7 +390,7 @@ def run_full_pipeline(
 
             # Phase 4: Assemble Payload (target-specific output path to avoid cross-target overwrites)
             if 4 not in skip_phases:
-                payload_output_path = os.path.join("data", "payloads", f"{target_id}_payload.json")
+                payload_output_path = os.path.join(_PROJECT_DATA_DIR, "payloads", f"{target_id}_payload.json")
                 payload = phase_4_assemble_payload(
                     query, ranked_results, confidence_threshold,
                     output_path=payload_output_path,

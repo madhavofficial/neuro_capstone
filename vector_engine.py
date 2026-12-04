@@ -46,7 +46,7 @@ _THREAD_LOCK_STATE = threading.local()
 MAX_CACHED_TARGETS = 16
 _TARGET_CACHE: "OrderedDict[str, tuple]" = OrderedDict()  # target_id -> (index, metadata, corpus_digest)
 
-from assemble_payload import canonical_target_id as _safe_target_id
+from assemble_payload import DATA_DIR, canonical_target_id as _safe_target_id
 
 
 @contextmanager
@@ -131,7 +131,7 @@ TOP_K_RETRIEVAL = 100   # bi-encoder candidate pool (wider recall net)
 TOP_K_FINAL     = 5     # cross-encoder survivors kept in payload
 
 def _get_faiss_dir():
-    path = "data/faiss"
+    path = os.path.join(DATA_DIR, "faiss")
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -169,7 +169,7 @@ def get_models():
 
 def _get_chunked_corpus_path(gene, variant):
     prefix = _safe_target_id(gene, variant)
-    return os.path.join("data/literature", f"{prefix}_chunked_corpus.json")
+    return os.path.join(DATA_DIR, "literature", f"{prefix}_chunked_corpus.json")
 
 def load_corpus(gene, variant):
     data_path = _get_chunked_corpus_path(gene, variant)

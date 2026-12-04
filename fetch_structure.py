@@ -14,9 +14,9 @@ import threading
 # ==========================================
 # ️ CONFIGURATION
 # ==========================================
-STRUCTURE_DIR = "data/structure"
-if not os.path.exists(STRUCTURE_DIR):
-    os.makedirs(STRUCTURE_DIR)
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+STRUCTURE_DIR = os.path.join(PROJECT_ROOT, "data", "structure")
+os.makedirs(STRUCTURE_DIR, exist_ok=True)
 
 # URLs
 UNIPROT_SEARCH_URL = "https://rest.uniprot.org/uniprotkb/search"

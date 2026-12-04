@@ -15,7 +15,9 @@ The pipeline is designed to be:
 
 import json
 import argparse
+import os
 from typing import Optional
+from assemble_payload import OUTPUT_PATH as DEFAULT_PAYLOAD_OUTPUT_PATH
 from orchestration import run_full_pipeline
 
 
@@ -72,7 +74,8 @@ def run_example(
         print_payload_summary(payload)
         
         # Save to file
-        output_file = "data/context_payload.json"
+        output_file = DEFAULT_PAYLOAD_OUTPUT_PATH
+        os.makedirs(os.path.dirname(output_file), exist_ok=True)
         with open(output_file, "w") as f:
             json.dump(payload, f, indent=2)
         print(f"[OK] Payload saved to {output_file}")

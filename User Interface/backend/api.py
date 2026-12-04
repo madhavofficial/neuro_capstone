@@ -135,6 +135,20 @@ class AnalyzeResponse(BaseModel):
 # HELPERS
 # ============================================================================
 
+def _resolve_artifact_path(path: Optional[str]) -> Optional[str]:
+    """Resolve an artifact path, preferring PROJECT_ROOT for relative paths."""
+    if not path:
+        return None
+    if os.path.isabs(path):
+        return path if os.path.isfile(path) else None
+    candidate = os.path.join(PROJECT_ROOT, path)
+    if os.path.isfile(candidate):
+        return candidate
+    if os.path.isfile(path):
+        return os.path.abspath(path)
+    return None
+
+
 def extract_evidence_from_payload(
     payload: Any,
 ) -> List[Dict[str, Any]]:
@@ -549,23 +563,8 @@ def find_physics_path(
     physics_json_path: Optional[str],
 ) -> Optional[str]:
 
-    if not physics_json_path:
-        return None
-
-    if os.path.isfile(physics_json_path):
-        return os.path.abspath(
-            physics_json_path
-        )
-
-    candidate = os.path.join(
-        PROJECT_ROOT,
-        physics_json_path,
-    )
-
-    if os.path.isfile(candidate):
-        return os.path.abspath(candidate)
-
-    return None
+    resolved = _resolve_artifact_path(physics_json_path)
+    return os.path.abspath(resolved) if resolved else None
 
 
 # ============================================================================
@@ -644,37 +643,34 @@ async def analyze_variant(
     # ========================================================================
 
     physics_data = None
+    resolved_physics_path = _resolve_artifact_path(physics_json_path)
 
-    if physics_json_path:
+    if resolved_physics_path:
 
-        if os.path.isfile(
-            physics_json_path
-        ):
+        try:
 
-            try:
+            with open(
+                resolved_physics_path,
+                "r",
+                encoding="utf-8",
+            ) as file:
 
-                with open(
-                    physics_json_path,
-                    "r",
-                    encoding="utf-8",
-                ) as file:
-
-                    physics_data = json.load(
-                        file
-                    )
-
-            except Exception as exc:
-
-                warnings["physics_error"] = (
-                    f"Failed to parse physics JSON: {str(exc)}"
+                physics_data = json.load(
+                    file
                 )
 
-        else:
+        except Exception as exc:
 
-            warnings["physics_missing"] = (
-                f"Physics JSON file missing at: "
-                f"{physics_json_path}"
+            warnings["physics_error"] = (
+                f"Failed to parse physics JSON: {str(exc)}"
             )
+
+    elif physics_json_path:
+
+        warnings["physics_missing"] = (
+            f"Physics JSON file missing at: "
+            f"{physics_json_path}"
+        )
 
     else:
 
@@ -687,32 +683,31 @@ async def analyze_variant(
     # ========================================================================
 
     pdb_content = None
+    resolved_pdb_path = _resolve_artifact_path(pdb_path)
 
-    if pdb_path:
+    if resolved_pdb_path:
 
-        if os.path.isfile(pdb_path):
+        try:
 
-            try:
+            with open(
+                resolved_pdb_path,
+                "r",
+                encoding="utf-8",
+            ) as file:
 
-                with open(
-                    pdb_path,
-                    "r",
-                    encoding="utf-8",
-                ) as file:
+                pdb_content = file.read()
 
-                    pdb_content = file.read()
+        except Exception as exc:
 
-            except Exception as exc:
-
-                warnings["pdb_error"] = (
-                    f"Failed to read PDB file: {str(exc)}"
-                )
-
-        else:
-
-            warnings["pdb_missing"] = (
-                f"PDB file missing at: {pdb_path}"
+            warnings["pdb_error"] = (
+                f"Failed to read PDB file: {str(exc)}"
             )
+
+    elif pdb_path:
+
+        warnings["pdb_missing"] = (
+            f"PDB file missing at: {pdb_path}"
+        )
 
     else:
 
