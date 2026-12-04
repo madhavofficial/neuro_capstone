@@ -125,13 +125,18 @@ class TestAnalyzeStructureWave2(unittest.TestCase):
         # Same-sign ARG -> LYS must NOT report gained salt bridges
         same_sign = analyze_structure.get_interactions(structure, 0, "A", 10, "ARG", "LYS")
         self.assertEqual(same_sign["salt_bridges_gained"], [])
+        self.assertEqual(same_sign["salt_bridges_gained_potential"], [])
 
-        # Charge-flipping ASP -> ARG SHOULD report gained salt bridge with GLU11
+        # Charge-flipping ASP -> ARG records CA-proximity candidate under
+        # salt_bridges_gained_potential (not observed salt_bridges_gained)
         flip = analyze_structure.get_interactions(structure, 0, "A", 10, "ASP", "ARG")
-        self.assertIn("GLU11", flip["salt_bridges_gained"])
+        self.assertEqual(flip["salt_bridges_gained"], [])
+        self.assertIn("GLU11", flip["salt_bridges_gained_potential"])
 
-        # HIP is in CHARGED_ATOMS; neutral HSD/HSE are not in _POSITIVE_RESIDUES
+        # HIP is in CHARGED_ATOMS; generic HIS and neutral HSD/HSE are excluded from _POSITIVE_RESIDUES
         self.assertIn("HIP", analyze_structure.CHARGED_ATOMS)
+        self.assertIn("HIP", analyze_structure._POSITIVE_RESIDUES)
+        self.assertNotIn("HIS", analyze_structure._POSITIVE_RESIDUES)
         self.assertNotIn("HSD", analyze_structure._POSITIVE_RESIDUES)
         self.assertNotIn("HSE", analyze_structure._POSITIVE_RESIDUES)
 
@@ -152,10 +157,12 @@ class TestAnalyzeStructureWave2(unittest.TestCase):
             # Requesting A53T on a GLY53 PDB must fail verification and return None
             self.assertIsNone(analyze_structure.analyze_protein(pdb_path, "A53T", verbose=False))
 
-            # Requesting G53P on a GLY53 PDB succeeds and flags Glycine Flexibility Lost
+            # Requesting G53P on a GLY53 PDB succeeds, flags Glycine Flexibility Lost,
+            # and includes salt_bridges_gained_potential in stability_audit
             result = analyze_structure.analyze_protein(pdb_path, "G53P", verbose=False)
             self.assertIsNotNone(result)
             self.assertEqual(result["stability_audit"]["backbone_strain"], "Glycine Flexibility Lost")
+            self.assertIn("salt_bridges_gained_potential", result["stability_audit"])
         finally:
             os.remove(pdb_path)
 
@@ -410,6 +417,65 @@ class TestFetchContextWave2(unittest.TestCase):
 
         self.assertEqual(res["ensembl_variant_phenotypes"], 0)
         self.assertFalse(any("overlap/region" in u for u in called_urls))
+
+
+class TestRetrievalAndRankingFairness(unittest.TestCase):
+    def test_literature_query_has_no_pathogenicity_bias(self):
+        import pipeline
+
+        q = pipeline._literature_query("SNCA", "A53T").lower()
+        self.assertIn("snca", q)
+        self.assertIn("a53t", q)
+        for biased in ("pathogenic", "aggregation", "misfolding"):
+            self.assertNotIn(biased, q)
+
+    def test_rerank_keyword_boost_is_monotonic_across_zero(self):
+        import vector_engine
+
+        candidates = [
+            {"chunk_id": "weak_neg", "chunk": "SNCA A53T variant mentioned briefly."},
+            {"chunk_id": "strong_pos", "chunk": "SNCA A53T detailed functional assay."},
+        ]
+        fake_ce = mock.MagicMock()
+        # weak_neg has raw score -0.1, strong_pos has raw score +1.0
+        fake_ce.predict.return_value = [-0.1, 1.0]
+
+        ranked = vector_engine.rerank(
+            "SNCA A53T",
+            candidates,
+            fake_ce,
+            keyword_boost_hints=["A53T"],
+        )
+        # Stronger raw positive score must still outrank weaker negative score
+        self.assertEqual(ranked[0]["chunk_id"], "strong_pos")
+        self.assertEqual(ranked[1]["chunk_id"], "weak_neg")
+        self.assertGreater(ranked[0]["rerank_score"], ranked[1]["rerank_score"])
+
+    def test_rerank_boosted_negative_never_outranks_nonmatching_positive(self):
+        import vector_engine
+
+        candidates = [
+            {"chunk_id": "weak_neg_match", "chunk": "SNCA A53T mentioned in passing."},
+            {"chunk_id": "weaker_neg_match", "chunk": "Another SNCA A53T passing note."},
+            {"chunk_id": "strong_pos_nonmatch", "chunk": "Strong biophysical alpha-synuclein paper."},
+        ]
+        fake_ce = mock.MagicMock()
+        fake_ce.predict.return_value = [-0.1, -0.5, 1.5]
+
+        ranked = vector_engine.rerank(
+            "SNCA A53T",
+            candidates,
+            fake_ce,
+            keyword_boost_hints=["A53T"],
+        )
+        # Non-matching positive (+1.5) must still outrank boosted negative matches,
+        # and relative ordering among negative matches must be preserved.
+        self.assertEqual(
+            [r["chunk_id"] for r in ranked],
+            ["strong_pos_nonmatch", "weak_neg_match", "weaker_neg_match"],
+        )
+        self.assertGreater(ranked[0]["rerank_score"], ranked[1]["rerank_score"])
+        self.assertGreater(ranked[1]["rerank_score"], ranked[2]["rerank_score"])
 
 
 if __name__ == "__main__":

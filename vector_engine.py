@@ -345,21 +345,32 @@ def rerank(query, candidates, cross_encoder, keyword_boost_hints=None):
     boost_aliases = keyword_boost_hints or []
 
     pairs = [(query, item["chunk"]) for item in candidates]
-    scores = cross_encoder.predict(pairs)
+    scores = [float(s) for s in cross_encoder.predict(pairs)]
+
+    matches = [
+        bool(boost_aliases and any(alias in item.get("chunk", "") for alias in boost_aliases))
+        for item in candidates
+    ]
+
+    # Cap any boost applied to negative-scored chunks so a boosted negative chunk
+    # can NEVER outrank a positive-scored chunk (matching or non-matching), while
+    # preserving strict relative ordering among boosted negative chunks.
+    min_positive = min((s for s in scores if s > 0), default=None)
+    max_neg_match = max((s for s, m in zip(scores, matches) if s < 0 and m), default=None)
+    if min_positive is not None and max_neg_match is not None:
+        neg_boost = max(0.0, min(KEYWORD_BOOST_SCORE, (min_positive - 1e-4) - max_neg_match))
+    else:
+        neg_boost = KEYWORD_BOOST_SCORE
 
     for i, item in enumerate(candidates):
-        raw_score = float(scores[i])
-        chunk_text = item.get("chunk", "")
-
-        # Keyword Safety Net: boost negative-scored chunks that mention the variant
-        if raw_score < 0 and boost_aliases:
-            hit = any(alias in chunk_text for alias in boost_aliases)
-            if hit:
-                logger.debug(
-                    f"Safety net boost applied for chunk {item.get('chunk_id', '?')} "
-                    f"(raw={raw_score:.3f}, aliases={boost_aliases})"
-                )
-                raw_score += KEYWORD_BOOST_SCORE
+        raw_score = scores[i]
+        if matches[i]:
+            applied_boost = neg_boost if raw_score < 0 else KEYWORD_BOOST_SCORE
+            logger.debug(
+                f"Keyword boost applied for chunk {item.get('chunk_id', '?')} "
+                f"(raw={raw_score:.3f}, boost={applied_boost:.3f}, aliases={boost_aliases})"
+            )
+            raw_score += applied_boost
 
         item["rerank_score"] = raw_score
 

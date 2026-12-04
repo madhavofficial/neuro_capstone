@@ -36,11 +36,10 @@ def test_threshold_filtering():
     assert len(filtered) == 2, "Should have 2 results above 0.7"
     assert low_conf is False, "Should not flag as low confidence"
     
-    # Test: Fail threshold (fallback)
+    # Test: Fail threshold (no below-threshold fallback returned as evidence)
     filtered, low_conf = filter_by_threshold(results, threshold=0.95)
-    assert len(filtered) == 1, "Should fallback to best result"
+    assert len(filtered) == 0, "Should not return below-threshold chunks as evidence"
     assert low_conf is True, "Should flag as low confidence"
-    assert filtered[0]["rerank_score"] == 0.9, "Should return best result"
     
     print("[OK] test_threshold_filtering passed")
 
@@ -159,7 +158,7 @@ def test_low_confidence_status():
     payload = assemble_payload(query, results, confidence_threshold=0.7)
     
     assert payload["status"] == "LOW_CONFIDENCE", "Should flag low confidence"
-    assert len(payload["evidence"]) == 1, "Should still return best result"
+    assert len(payload["evidence"]) == 0, "Below-threshold chunks must not be returned as evidence"
     
     print("[OK] test_low_confidence_status passed")
 

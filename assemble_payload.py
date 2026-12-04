@@ -465,7 +465,7 @@ def filter_by_threshold(
     if passed:
         return passed, False
 
-    return [results[0]], True   # best fallback, flagged low confidence
+    return [], True   # no chunks met confidence threshold
 
 
 def deduplicate_by_pmid(

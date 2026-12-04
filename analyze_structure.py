@@ -200,7 +200,9 @@ AGGREGATION_A3V = {
 PACKING_VOLUME_LOSS = 20.0
 PACKING_CONTACT_DISTANCE = 4.5
 _BACKBONE_ATOMS = {"N", "CA", "C", "O", "OXT"}
-_POSITIVE_RESIDUES = {"ARG", "LYS", "HIS", "HIP"}
+# Only explicitly protonated histidine (HIP) is treated as positively charged;
+# generic HIS has unspecified protonation (predominantly neutral at pH 7.4).
+_POSITIVE_RESIDUES = {"ARG", "LYS", "HIP"}
 _NEGATIVE_RESIDUES = {"ASP", "GLU"}
 _POLAR_RESIDUES = {
     "SER", "THR", "TYR", "ASN", "GLN", "HIS", "HSD", "HSE", "HIP", "TRP", "LYS", "ARG", "ASP", "GLU",
@@ -553,6 +555,7 @@ def get_interactions(structure, model_id, chain_id, res_id, wt_resname, mut_resn
     interactions = {
         "salt_bridges_lost": [],
         "salt_bridges_gained": [],
+        "salt_bridges_gained_potential": [],
         "disulfides_lost": [],
         "disulfides_gained": [],
         "h_bonds_lost_est": 0,
@@ -623,14 +626,14 @@ def get_interactions(structure, model_id, chain_id, res_id, wt_resname, mut_resn
                 if not mut_creates_bridge:
                     continue
                 
-                # Assume mutation preserves backbone geometry - use existing CA distance as proxy
-                # If neighbor is within salt bridge range of WT CA, MUT could form bridge
+                # Without a modeled mutant side chain, CA-CA proximity (< 8.0 Å) is only
+                # a potential interaction, not an observed salt bridge. Record it under
+                # salt_bridges_gained_potential while keeping salt_bridges_gained empty.
                 neighbor_atoms = CHARGED_ATOMS.get(neighbor_name, [])
                 if neighbor_atoms and "CA" in target_res:
                     ca_dist = target_res["CA"] - neighbor["CA"] if "CA" in neighbor else float("inf")
-                    # Conservative estimate: only flag if CAs are close enough for sidechain contact
-                    if ca_dist < 8.0:  # Arg/Lys sidechains can extend ~6-7Å from CA
-                        interactions["salt_bridges_gained"].append(f"{neighbor_name}{neighbor.id[1]}")
+                    if ca_dist < 8.0:
+                        interactions["salt_bridges_gained_potential"].append(f"{neighbor_name}{neighbor.id[1]}")
 
     # 8) Disulfides: SG-SG < 2.5Å
     cys_variants = {"CYS", "CYX"}  # Include disulfide-bonded cysteine
@@ -1058,6 +1061,7 @@ def analyze_protein(pdb_path, variant_code, *, chain_id: str | None = None, verb
         "stability_audit": {
             "salt_bridges_lost": interaction_data['salt_bridges_lost'],
             "salt_bridges_gained": interaction_data['salt_bridges_gained'],
+            "salt_bridges_gained_potential": interaction_data.get('salt_bridges_gained_potential', []),
             "disulfides_lost": interaction_data['disulfides_lost'],
             "disulfides_gained": interaction_data['disulfides_gained'],
             "h_bonds_lost_est": interaction_data['h_bonds_lost_est'],

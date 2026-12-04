@@ -106,7 +106,8 @@ def _clean_literature_text(text: str | None) -> str:
 
 
 def _literature_query(gene: str, variant: str) -> str:
-    return f'("{gene}" AND "{variant}") AND (pathogenic OR aggregation OR misfolding)'
+    """Neutral variant-level literature query without directional pathogenicity bias."""
+    return f'"{gene}" AND "{variant}"'
 
 
 def extract_dbsnp_citation_pmids(context_data: Optional[dict]) -> list[str]:
