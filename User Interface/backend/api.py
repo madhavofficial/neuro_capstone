@@ -600,6 +600,17 @@ async def analyze_variant(
             detail="Gene and variant are required.",
         )
 
+    if (
+        not re.match(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$", gene)
+        or not re.match(r"^[A-Za-z0-9._*+-]{1,64}$", variant)
+        or ".." in gene
+        or ".." in variant
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid gene or variant format.",
+        )
+
     warnings: Dict[str, str] = {}
 
     # ========================================================================
@@ -613,6 +624,8 @@ async def analyze_variant(
                 run_pipeline,
                 gene,
                 variant,
+                run_fetch_literature=False,
+                run_process_literature=False,
             )
         )
 
@@ -720,6 +733,7 @@ async def analyze_variant(
     ] = None
 
     payload_note: Optional[str] = None
+    llm_directive: Optional[str] = None
 
     try:
 
@@ -760,6 +774,12 @@ async def analyze_variant(
                 )
             )
 
+            llm_directive = (
+                evidence_payload.get(
+                    "llm_directive"
+                )
+            )
+
         evidence = extract_evidence_from_payload(
             evidence_payload
         )
@@ -789,6 +809,7 @@ async def analyze_variant(
             context_data=context_data,
             evidence=evidence,
             status=pipeline_status,
+            llm_directive=llm_directive,
         )
         if reasoning_res:
             clinical_narrative = reasoning_res.get("unstructured_verdict") or clinical_narrative

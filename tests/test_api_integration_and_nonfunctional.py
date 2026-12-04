@@ -54,6 +54,12 @@ class TestAPIIntegration(unittest.TestCase):
         self.assertEqual(resp_ws.status_code, 400)
         self.assertIn("required", resp_ws.json()["detail"].lower())
 
+        # Path-traversal / invalid identifier characters -> explicit 400 Bad Request
+        resp_trav1 = self.client.post("/analyze", json={"gene": "../etc", "variant": "A53T"})
+        self.assertEqual(resp_trav1.status_code, 400)
+        resp_trav2 = self.client.post("/analyze", json={"gene": "SNCA", "variant": "../../passwd"})
+        self.assertEqual(resp_trav2.status_code, 400)
+
     def test_analyze_happy_path_and_top5_evidence_cap(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             pdb_file = Path(tmpdir) / "SNCA.pdb"
@@ -85,6 +91,7 @@ class TestAPIIntegration(unittest.TestCase):
                     "literature_rag": "SUCCESS",
                     "clinical_context": "HIGH",
                 },
+                "llm_directive": "SYSTEM DIRECTIVE — TEST_FORWARDING",
                 "evidence": mock_evidence,
             }
             mock_reasoning = {
@@ -102,15 +109,26 @@ class TestAPIIntegration(unittest.TestCase):
                 api_module,
                 "run_pipeline",
                 return_value=(str(pdb_file), mock_context, str(physics_file)),
-            ), patch.object(
+            ) as mock_run_pipeline, patch.object(
                 api_module,
                 "run_full_pipeline",
                 return_value=mock_payload,
             ), patch(
                 "reasoning_engine.generate_reasoning",
                 return_value=mock_reasoning,
-            ):
+            ) as mock_generate_reasoning:
                 resp = self.client.post("/analyze", json={"gene": " SNCA ", "variant": " A53T "})
+
+        mock_run_pipeline.assert_called_once_with(
+            "SNCA",
+            "A53T",
+            run_fetch_literature=False,
+            run_process_literature=False,
+        )
+        self.assertEqual(
+            mock_generate_reasoning.call_args.kwargs.get("llm_directive"),
+            "SYSTEM DIRECTIVE — TEST_FORWARDING",
+        )
 
         self.assertEqual(resp.status_code, 200)
         data = resp.json()

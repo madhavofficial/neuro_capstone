@@ -22,6 +22,8 @@ if str(backend_dir) not in sys.path:
 
 from reasoning_engine import (
     _fallback_reasoning,
+    clean_and_parse_json,
+    construct_reasoning_prompt,
     validate_and_sanitize_reasoning,
     sanitize_narrative_pmids,
     generate_reasoning,
@@ -173,6 +175,79 @@ class TestReasoningAndBenchmarkRegressions(unittest.TestCase):
                 self.assertTrue(kwargs.get("run_analysis"))
                 self.assertFalse(kwargs.get("run_context"))
                 self.assertFalse(kwargs.get("run_fetch_literature"))
+
+    def test_none_context_fields_do_not_crash_prompt_or_fallback(self):
+        """Regression: clinvar=None / alphamissense_sniper=None must not raise AttributeError."""
+        context_data = {"clinvar": None, "alphamissense_sniper": None}
+        physics_data = {
+            "deltas": {"delta_volume": 27.5, "delta_charge": 0, "delta_hydrophobicity": -2.5},
+            "structural_context_wt": {"sasa": 51.5, "exposure": "Exposed", "plddt_confidence": 89.62},
+            "monomer_ddg": -0.21,
+        }
+        prompt = construct_reasoning_prompt("SNCA", "A53T", physics_data, context_data, [], status="STRUCTURAL_DISCOVERY_VUS")
+        self.assertIn("89.62", prompt)
+        self.assertIn("-0.21 kcal/mol", prompt)
+        self.assertIn("STRUCTURAL_DISCOVERY_VUS", prompt)
+        self.assertIn("SYSTEM DIRECTIVE — STRUCTURAL_DISCOVERY_VUS:", prompt)
+        self.assertIn("ThT aggregation assay", prompt)
+
+        custom_prompt = construct_reasoning_prompt(
+            "SNCA", "A53T", physics_data, context_data, [], status="SUCCESS", llm_directive="CUSTOM_DIRECTIVE_TOKEN"
+        )
+        self.assertIn("CUSTOM_DIRECTIVE_TOKEN", custom_prompt)
+
+        res = _fallback_reasoning("SNCA", "A53T", physics_data, context_data, [], status="STRUCTURAL_DISCOVERY_VUS", source_note="test")
+        self.assertEqual(res["structured_data"]["verdict_badge"], "VUS / INSUFFICIENT_EVIDENCE")
+        self.assertIn("-0.21 kcal/mol", res["unstructured_verdict"])
+
+    def test_conflicting_clinvar_is_not_classified_pathogenic(self):
+        """Regression: ClinVar 'Conflicting classifications of pathogenicity' must map to VUS, not CLINVAR_PATHOGENIC."""
+        context_data = {
+            "clinvar": {
+                "variant_match": True,
+                "scope": "exact_variant",
+                "clinical_significance": "Conflicting classifications of pathogenicity",
+                "conditions": ["Autosomal dominant Parkinson disease 8"],
+            },
+            "alphamissense_sniper": {"score": 0.5756, "verdict": "Pathogenic"},
+        }
+        res = _fallback_reasoning("LRRK2", "L119P", None, context_data, [], status="SUCCESS", source_note="test")
+        self.assertEqual(res["structured_data"]["verdict_badge"], "VUS")
+        self.assertNotIn("PATHOGENIC", res["structured_data"]["verdict_badge"])
+
+        prompt = construct_reasoning_prompt("LRRK2", "L119P", None, context_data, [])
+        self.assertIn("Score 0.5756 (Pathogenic)", prompt)
+
+    def test_pmid_sanitization_covers_lowercase_multi_urls_and_structured_fields(self):
+        """Regression: lowercase pmid, multi-PMID brackets, PubMed URLs, and structured fields are sanitized."""
+        evidence = [{"pmid": "11111111", "title": "Real", "text": "Real"}]
+        narrative = (
+            "Confirmed by [PMIDs: 11111111, 99999999], lowercase pmid: 88888888, "
+            "and https://pubmed.ncbi.nlm.nih.gov/77777777/."
+        )
+        structured = {
+            "executive_bottom_line": "Pathogenic [PMID: 11111111] and fake pmid 66666666.",
+            "molecular_mechanism": {
+                "key_disruption": "Helix break",
+                "biophysical_rationale": "See [PMID: 55555555] and [PMID: 11111111].",
+                "affected_motif": "N-term",
+            },
+            "cited_pmids": ["11111111", "99999999"],
+            "experimental_highlights": [],
+        }
+        clean_narr, clean_struct = validate_and_sanitize_reasoning(narrative, structured, evidence)
+        self.assertIn("[PMID: 11111111]", clean_narr)
+        for fake in ("99999999", "88888888", "77777777"):
+            self.assertNotIn(fake, clean_narr)
+        self.assertNotIn("66666666", clean_struct["executive_bottom_line"])
+        self.assertIn("[PMID: 11111111]", clean_struct["executive_bottom_line"])
+        self.assertNotIn("55555555", clean_struct["molecular_mechanism"]["biophysical_rationale"])
+        self.assertEqual(clean_struct["cited_pmids"], ["11111111"])
+
+    def test_clean_and_parse_json_rejects_non_dict(self):
+        self.assertIsNone(clean_and_parse_json('["not", "a", "dict"]'))
+        self.assertEqual(clean_and_parse_json('<think>unfinished thinking... {"a": 1}'), None)
+        self.assertEqual(clean_and_parse_json('<think>done</think>\n```json\n{"a": 1}\n```'), {"a": 1})
 
 
 if __name__ == "__main__":
