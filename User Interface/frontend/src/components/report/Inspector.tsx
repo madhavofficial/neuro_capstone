@@ -5,6 +5,7 @@ import { fixed, plddtBand, signed } from '../../lib/report';
 import ProteinViewer from '../ProteinViewer';
 import SequenceTrack from '../SequenceTrack';
 import { Bar, Empty, Ext, LEAN_STYLE, LeanDot, Stars, Stat } from '../ui';
+import { ThermoMpnnGauge } from './Gauges';
 
 export type InspectorSection =
   | 'structure'
@@ -403,7 +404,7 @@ function formatLostGained(lost: number, gained: number): string {
 function BiophysicsDetail({ report }: { report: Report }) {
   const { physics } = report;
 
-  if (!physics.available && physics.ddg === null) {
+  if (!physics.available && physics.ddg === null && !physics.audit) {
     return <Empty>No biophysical or structural stability metrics were returned for this variant.</Empty>;
   }
 
@@ -412,7 +413,7 @@ function BiophysicsDetail({ report }: { report: Report }) {
       {/* ThermoMPNN */}
       <section className="space-y-2">
         <h2 className="text-[14px] font-semibold text-ink">Folding stability (ThermoMPNN)</h2>
-        <div className="rounded-lg border border-line p-4">
+        <div className="rounded-lg border border-line p-4 space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <span className="font-mono text-[18px] font-semibold tabular text-ink">
               {physics.ddg !== null ? `${signed(physics.ddg, 2)} kcal/mol` : 'Not scored'}
@@ -427,7 +428,8 @@ function BiophysicsDetail({ report }: { report: Report }) {
                 : physics.ddgStatus ?? 'Unavailable'}
             </span>
           </div>
-          <p className="mt-2 text-[12.5px] text-ink-subtle">
+          <ThermoMpnnGauge ddg={physics.ddg} />
+          <p className="text-[12.5px] text-ink-subtle">
             Monomer folding ΔΔG uses the S669 sign convention (positive values indicate destabilisation).
           </p>
         </div>

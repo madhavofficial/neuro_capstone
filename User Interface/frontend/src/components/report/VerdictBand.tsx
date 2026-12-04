@@ -1,7 +1,7 @@
 import { AlertTriangle, FlaskConical, SlidersHorizontal } from 'lucide-react';
 import type { Report } from '../../lib/report';
 import { Ext, LEAN_STYLE, Stars, VERDICT_STYLE } from '../ui';
-import { AlphaMissenseGauge, ThermoMpnnGauge } from './Gauges';
+import { AlphaMissenseGauge } from './Gauges';
 import type { InspectorSection } from './Inspector';
 
 export default function VerdictBand({
@@ -15,7 +15,6 @@ export default function VerdictBand({
   const tone = VERDICT_STYLE[verdict.type];
   const clinvarSignal = signals.find((s) => s.id === 'clinvar');
   const amSignal = signals.find((s) => s.id === 'alphamissense');
-  const ddgSignal = signals.find((s) => s.id === 'ddg');
 
   return (
     <section aria-labelledby="dossier-heading" className="space-y-0">
@@ -87,13 +86,13 @@ export default function VerdictBand({
         </div>
       </header>
 
-      {/* ── Calibrated independent signal strip (3 visual instruments) ──── */}
-      <div className="grid grid-cols-1 divide-y divide-line border-b border-line md:grid-cols-3 md:divide-x md:divide-y-0">
+      {/* ── Calibrated independent signal strip (ClinVar + AlphaMissense) ── */}
+      <div className="grid grid-cols-1 divide-y divide-line border-b border-line md:grid-cols-2 md:divide-x md:divide-y-0">
         {/* 1. ClinVar */}
         <button
           type="button"
           onClick={() => onInspect('clinical')}
-          className="group flex flex-col justify-between gap-3 py-5 text-left transition-colors hover:bg-tint/45 md:pr-6"
+          className="group flex flex-col justify-between gap-3 py-5 text-left transition-colors hover:bg-tint/45 md:pr-8"
         >
           <div className="flex items-baseline justify-between gap-2">
             <span className="kicker">01 · ClinVar Registry</span>
@@ -123,7 +122,7 @@ export default function VerdictBand({
         <button
           type="button"
           onClick={() => onInspect('clinical')}
-          className="group flex flex-col justify-between gap-3 py-5 text-left transition-colors hover:bg-tint/45 md:px-6"
+          className="group flex flex-col justify-between gap-3 py-5 text-left transition-colors hover:bg-tint/45 md:pl-8"
         >
           <div className="flex items-baseline justify-between gap-2">
             <span className="kicker">02 · AlphaMissense</span>
@@ -144,41 +143,11 @@ export default function VerdictBand({
             <AlphaMissenseGauge score={amSignal?.numeric ?? null} />
           </div>
         </button>
-
-        {/* 3. ThermoMPNN ΔΔG */}
-        <button
-          type="button"
-          onClick={() => onInspect('biophysics')}
-          className="group flex flex-col justify-between gap-3 py-5 text-left transition-colors hover:bg-tint/45 md:pl-6"
-        >
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="kicker">03 · ThermoMPNN ΔΔG</span>
-            {ddgSignal && (
-              <span className={`font-mono text-[11px] font-medium ${LEAN_STYLE[ddgSignal.lean].text}`}>
-                {LEAN_STYLE[ddgSignal.lean].label}
-              </span>
-            )}
-          </div>
-
-          <div className="space-y-2.5">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono text-[21px] font-semibold leading-none tabular text-ink">
-                {ddgSignal?.value ?? 'Not scored'}
-              </span>
-              <span className="text-[11.5px] text-ink-faint">+ destabilising</span>
-            </div>
-            <ThermoMpnnGauge ddg={ddgSignal?.numeric ?? null} />
-          </div>
-        </button>
       </div>
 
-      {/* Concordance bar + collapsible warnings */}
-      <div className="flex flex-col gap-2 border-b border-line py-3 sm:flex-row sm:items-center sm:justify-between">
-        <p className="text-[13px] text-ink-muted">
-          <span className="font-medium text-ink">Concordance:</span> {report.concordance}
-        </p>
-
-        {report.provenance.warnings.length > 0 && (
+      {/* Collapsible pipeline warnings (only rendered when present) */}
+      {report.provenance.warnings.length > 0 && (
+        <div className="border-b border-line py-3">
           <details className="group">
             <summary className="flex cursor-pointer list-none items-center gap-1.5 font-mono text-[11.5px] font-medium text-vus marker:hidden">
               <AlertTriangle aria-hidden className="h-3.5 w-3.5" />
@@ -190,8 +159,8 @@ export default function VerdictBand({
               ))}
             </ul>
           </details>
-        )}
-      </div>
+        </div>
+      )}
     </section>
   );
 }
