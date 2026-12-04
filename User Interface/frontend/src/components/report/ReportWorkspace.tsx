@@ -49,7 +49,7 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
 
               {/* Editorial serif lead-in */}
               <p className="font-serif text-[20px] leading-[1.48] text-ink">
-                {verdict.bottomLine ?? verdict.description}
+                <CitedText text={verdict.bottomLine ?? verdict.description} retrieved={retrievedPmids} />
               </p>
 
               {/* Molecular mechanism inset */}
@@ -68,7 +68,7 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
                   </h3>
                   {reasoning.mechanism.rationale && (
                     <p className="text-[13.5px] leading-relaxed text-ink-muted">
-                      {reasoning.mechanism.rationale}
+                      <CitedText text={reasoning.mechanism.rationale} retrieved={retrievedPmids} />
                     </p>
                   )}
                 </div>

@@ -1,7 +1,7 @@
 import { Fragment } from 'react';
 import { Ext } from '../ui';
 
-const CITATION = /(\[(?:Unverified\s+)?PMID:?\s*\d+\]|Unverified PMID \d+)/gi;
+const CITATION = /(\[(?:Unverified\s+)?PMID:?\s*\d{4,9}\]|\bUnverified\s+PMID:?\s*\d{4,9}\b|\bPMID:?\s*\d{4,9}\b)/gi;
 
 /**
  * Renders text with PMID citations. Only PMIDs present in the retrieved
@@ -14,7 +14,7 @@ export function CitedText({ text, retrieved }: { text: string; retrieved: Set<st
     <>
       {parts.map((part, index) => {
         const pmid = part.match(/(\d{4,9})/)?.[1];
-        const isCitation = /PMID/i.test(part) && pmid && (part.startsWith('[') || /^Unverified/i.test(part));
+        const isCitation = /^\[?(?:Unverified\s+)?PMID:?\s*\d{4,9}\]?$/i.test(part);
         if (!isCitation || !pmid) return <Fragment key={index}>{part}</Fragment>;
 
         const verified = !/unverified/i.test(part) && retrieved.has(pmid);

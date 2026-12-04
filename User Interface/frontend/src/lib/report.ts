@@ -216,7 +216,7 @@ function verdictHeadline(title: string, type: VerdictType): string {
     .replace(/^(CLINVAR|ALPHAMISSENSE)_/i, '')
     .trim();
 
-  if (/uncertain|\bVUS\b|insufficient/i.test(cleaned) || (type === 'VUS' && !/pathogenic|benign/i.test(cleaned))) {
+  if (/uncertain|conflicting|\bVUS\b|insufficient/i.test(cleaned) || (type === 'VUS' && !/pathogenic|benign/i.test(cleaned))) {
     return 'Uncertain significance';
   }
 

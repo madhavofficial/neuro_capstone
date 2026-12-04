@@ -30,23 +30,27 @@ export default function ProteinViewer({ pdbContent, variant, height = 360 }: Pro
   const position = Number(variant.match(/\d+/)?.[0] ?? Number.NaN);
   const hasSite = Number.isFinite(position);
 
-  // Create viewer once per structure.
+  // Create viewer once per structure and clean up WebGL resources on unmount/change.
   useEffect(() => {
     let cancelled = false;
     let observer: ResizeObserver | null = null;
+    const host = hostRef.current;
+
+    setFailed(false);
+    setReady(false);
 
     (async () => {
       try {
         const $3Dmol: any = await import('3dmol');
-        if (cancelled || !hostRef.current) return;
-        const viewer = $3Dmol.createViewer(hostRef.current, { backgroundColor: '#FFFFFF', antialias: true });
+        if (cancelled || !host) return;
+        const viewer = $3Dmol.createViewer(host, { backgroundColor: '#FFFFFF', antialias: true });
         viewer.addModel(pdbContent, 'pdb');
         viewerRef.current = viewer;
         observer = new ResizeObserver(() => {
           viewer.resize();
           viewer.render();
         });
-        observer.observe(hostRef.current);
+        observer.observe(host);
         setReady(true);
       } catch {
         if (!cancelled) setFailed(true);
@@ -56,13 +60,28 @@ export default function ProteinViewer({ pdbContent, variant, height = 360 }: Pro
     return () => {
       cancelled = true;
       observer?.disconnect();
-      viewerRef.current?.clear();
-      viewerRef.current = null;
+      if (viewerRef.current) {
+        try {
+          viewerRef.current.spin(false);
+          viewerRef.current.clear();
+        } catch {
+          // Ignore teardown errors from 3Dmol.
+        }
+        viewerRef.current = null;
+      }
+      if (host) {
+        const canvas = host.querySelector('canvas');
+        if (canvas) {
+          const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+          gl?.getExtension('WEBGL_lose_context')?.loseContext();
+        }
+        host.innerHTML = '';
+      }
       setReady(false);
     };
   }, [pdbContent]);
 
-  // Apply styling whenever the colour mode changes.
+  // Apply styling whenever the colour mode or variant changes without resetting user camera.
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!ready || !viewer) return;
@@ -95,10 +114,17 @@ export default function ProteinViewer({ pdbContent, variant, height = 360 }: Pro
       );
     }
 
+    viewer.render();
+  }, [ready, mode, hasSite, position, variant]);
+
+  // Frame the structure once per newly loaded model.
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!ready || !viewer) return;
     viewer.zoomTo();
     viewer.zoom(1.3);
     viewer.render();
-  }, [ready, mode, hasSite, position, variant]);
+  }, [ready]);
 
   useEffect(() => {
     const viewer = viewerRef.current;

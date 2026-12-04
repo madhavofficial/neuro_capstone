@@ -17,7 +17,12 @@ export default function SequenceTrack({ pdbContent, variant, flank }: SequenceTr
 
   const site = diff.changeIndex;
   const start = flank !== undefined && site !== null ? Math.max(0, site - flank) : 0;
-  const end = flank !== undefined && site !== null ? Math.min(diff.wildType.length, site + flank + 1) : diff.wildType.length;
+  const end =
+    flank !== undefined
+      ? site !== null
+        ? Math.min(diff.wildType.length, site + flank + 1)
+        : Math.min(diff.wildType.length, flank * 2 + 1)
+      : diff.wildType.length;
   const wt = diff.wildType.slice(start, end);
   const mut = diff.variant.slice(start, end);
   const local = site !== null ? site - start : null;
@@ -26,7 +31,24 @@ export default function SequenceTrack({ pdbContent, variant, flank }: SequenceTr
     const scroller = scrollerRef.current;
     const target = siteRef.current;
     if (!scroller || !target) return;
-    scroller.scrollLeft = target.offsetLeft - scroller.clientWidth / 2 + target.offsetWidth / 2;
+
+    const center = () => {
+      if (scroller.clientWidth <= 0) return false;
+      scroller.scrollLeft = Math.max(
+        0,
+        target.offsetLeft - scroller.clientWidth / 2 + target.offsetWidth / 2,
+      );
+      return true;
+    };
+
+    if (center()) return;
+
+    // When mounted inside a closed <dialog>, clientWidth is 0 until showModal() runs.
+    const observer = new ResizeObserver(() => {
+      if (center()) observer.disconnect();
+    });
+    observer.observe(scroller);
+    return () => observer.disconnect();
   }, [diff]);
 
   if (diff.wildType.length === 0) {
@@ -47,9 +69,9 @@ export default function SequenceTrack({ pdbContent, variant, flank }: SequenceTr
 
       <div
         ref={scrollerRef}
-        tabIndex={flank === undefined ? 0 : -1}
+        tabIndex={0}
         aria-label="Wild-type and variant amino-acid sequence"
-        className={`rounded-[4px] border border-line bg-surface py-2 pr-3 ${flank === undefined ? 'overflow-x-auto' : 'overflow-hidden'}`}
+        className="overflow-x-auto rounded-[4px] border border-line bg-surface py-2 pr-3"
       >
         <div className="relative w-max">
           <Row label="">
