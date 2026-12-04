@@ -1,10 +1,3 @@
-const DISORDERS = [
-  { name: "Parkinson's disease", genes: 'SNCA, LRRK2, PARK7, PINK1, PRKN, GBA1' },
-  { name: "Alzheimer's disease", genes: 'APP, PSEN1, PSEN2, MAPT' },
-  { name: 'Amyotrophic lateral sclerosis & FTD', genes: 'TARDBP, FUS, GRN' },
-  { name: 'Hereditary amyloidosis', genes: 'TTR' },
-];
-
 export default function AboutPage() {
   return (
     <div className="mx-auto max-w-[860px] space-y-12 py-4">
@@ -20,7 +13,7 @@ export default function AboutPage() {
         </p>
       </header>
 
-      <section className="grid gap-8 border-b border-line pb-10 sm:grid-cols-3">
+      <section className="grid gap-8 sm:grid-cols-3">
         {[
           {
             num: '01',
@@ -44,26 +37,6 @@ export default function AboutPage() {
             <p className="text-[13.5px] leading-relaxed text-ink-muted">{item.body}</p>
           </div>
         ))}
-      </section>
-
-      <section className="space-y-3">
-        <h2 className="font-serif text-[22px] font-medium text-ink">Primary neurodegenerative focus</h2>
-        <table className="w-full border-collapse border-y border-line text-left text-[13.5px]">
-          <thead className="border-b border-line font-mono text-[11.5px] uppercase tracking-[0.06em] text-ink-faint">
-            <tr>
-              <th className="py-2.5 pr-4 font-medium">Disorder group</th>
-              <th className="py-2.5 font-medium">Representative genes</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {DISORDERS.map((d) => (
-              <tr key={d.name}>
-                <td className="py-3 pr-4 font-medium text-ink">{d.name}</td>
-                <td className="py-3 font-mono text-[12.5px] text-ink-muted">{d.genes}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
       </section>
     </div>
   );
