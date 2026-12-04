@@ -70,18 +70,16 @@ export function ThermoMpnnGauge({ ddg }: { ddg: number | null }) {
       ? 'bg-line-strong'
       : ddg >= 1
         ? 'bg-path'
-        : ddg <= -1
-          ? 'bg-benign'
-          : 'bg-ink';
+        : 'bg-ink';
 
   return (
     <div className="space-y-1.5" aria-label={ddg !== null ? `ThermoMPNN delta-delta-G ${ddg.toFixed(2)} kcal per mol` : 'ThermoMPNN not scored'}>
       <div className="relative h-2.5 w-full overflow-visible">
         <div className="flex h-2 w-full overflow-hidden rounded-[2px] border border-line">
-          {/* Stabilising: −3 to −1 (33.3%) */}
-          <div className="h-full bg-benign-soft" style={{ width: '33.33%' }} />
+          {/* Stabilising: −3 to −1 (33.3%) — neutral tint since stabilising ≠ benign */}
+          <div className="h-full bg-tint" style={{ width: '33.33%' }} />
           {/* Neutral: −1 to +1 (33.3%) */}
-          <div className="h-full border-x border-line-strong bg-tint" style={{ width: '33.34%' }} />
+          <div className="h-full border-x border-line-strong bg-canvas" style={{ width: '33.34%' }} />
           {/* Destabilising: +1 to +3 (33.3%) */}
           <div className="h-full bg-path-soft" style={{ width: '33.33%' }} />
         </div>

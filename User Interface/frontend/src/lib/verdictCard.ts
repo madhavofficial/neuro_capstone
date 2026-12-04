@@ -34,7 +34,7 @@ export function resolveVerdictHero(data: AnalyzeResponse): VerdictHeroModel {
   const context = data.context_data as Record<string, any> | null | undefined;
   const physics = data.physics_data as Record<string, any> | null | undefined;
   const clinvar = context?.clinvar as Record<string, any> | null | undefined;
-  const alphaMissense = context?.alphamissense_sniper as Record<string, any> | null | undefined;
+  const alphaMissense = (context?.alphamissense_sniper ?? context?.alphamissense) as Record<string, any> | null | undefined;
   const structured = data.structured_reasoning;
 
   const rawClinvarSig =
@@ -134,7 +134,7 @@ export function resolveVerdictHero(data: AnalyzeResponse): VerdictHeroModel {
       verdictDescription = STRUCTURE_ONLY_HYPOTHESIS_DESCRIPTION;
     } else if (
       customBadgeBenign ||
-      (alphaVerdict.includes('benign') && Number.isFinite(alphaScore) && alphaScore < 0.50)
+      (alphaVerdict.includes('benign') && Number.isFinite(alphaScore) && alphaScore < 0.34)
     ) {
       verdictType = 'BENIGN';
       verdictTitle = 'HYPOTHESIS: BENIGN';
@@ -162,7 +162,7 @@ export function resolveVerdictHero(data: AnalyzeResponse): VerdictHeroModel {
     verdictDescription = structured?.executive_bottom_line || PATHOGENIC_MULTIMODAL_DESCRIPTION;
   } else if (
     hasClinvarBenign ||
-    (alphaVerdict.includes('benign') && Number.isFinite(alphaScore) && alphaScore < 0.50)
+    (alphaVerdict.includes('benign') && Number.isFinite(alphaScore) && alphaScore < 0.34)
   ) {
     verdictType = 'BENIGN';
     verdictTitle = 'BENIGN / LIKELY BENIGN';

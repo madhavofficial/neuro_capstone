@@ -374,7 +374,7 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
                       : '—'}
                   </dd>
                   <dd className="text-[11.5px] text-ink-subtle">
-                    {physics.audit?.backboneStrain ?? 'No strain'}
+                    {physics.audit ? (physics.audit.backboneStrain ?? 'None detected') : '—'}
                   </dd>
                 </div>
               </dl>
