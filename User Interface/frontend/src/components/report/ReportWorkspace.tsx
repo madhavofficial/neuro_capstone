@@ -346,6 +346,20 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
                         <DeltaBar delta={row.delta} maxAbs={DELTA_SCALE[row.label] ?? 100} />
                       </li>
                     ))}
+                    {physics.deltaAggregation !== null && (
+                      <li className="space-y-1">
+                        <div className="flex items-baseline justify-between gap-2 text-[12.5px]">
+                          <span className="font-medium text-ink">
+                            Aggregation
+                            <span className="ml-1 font-normal text-ink-faint">(AGGRESCAN Δa4v)</span>
+                          </span>
+                          <span className="font-mono font-semibold tabular text-ink">
+                            {signed(physics.deltaAggregation, 3)}
+                          </span>
+                        </div>
+                        <DeltaBar delta={physics.deltaAggregation} maxAbs={0.5} />
+                      </li>
+                    )}
                   </ul>
                 </div>
               )}

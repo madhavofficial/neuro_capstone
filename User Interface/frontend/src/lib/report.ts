@@ -107,6 +107,8 @@ export interface Report {
     rows: PropertyRow[];
     ddg: number | null;
     ddgStatus: string | null;
+    ddgError: string | null;
+    deltaAggregation: number | null;
     site: {
       plddt: number | null;
       sasa: number | null;
@@ -538,6 +540,8 @@ export function buildReport(data: AnalyzeResponse): Report {
       rows,
       ddg,
       ddgStatus,
+      ddgError: str(physics.thermompnn_error),
+      deltaAggregation: num(physics.delta_aggregation),
       site: {
         plddt: num(site.plddt_confidence),
         sasa: num(site.sasa),

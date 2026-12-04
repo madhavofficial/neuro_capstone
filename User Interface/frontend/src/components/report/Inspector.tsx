@@ -429,6 +429,11 @@ function BiophysicsDetail({ report }: { report: Report }) {
             </span>
           </div>
           <ThermoMpnnGauge ddg={physics.ddg} />
+          {physics.ddg === null && physics.ddgError && (
+            <p className="rounded-[4px] border border-line bg-canvas px-3 py-2 font-mono text-[11.5px] text-ink-muted">
+              ThermoMPNN error: {physics.ddgError}
+            </p>
+          )}
           <p className="text-[12.5px] text-ink-subtle">
             Monomer folding ΔΔG uses the S669 sign convention (positive values indicate destabilisation).
           </p>
@@ -514,6 +519,20 @@ function BiophysicsDetail({ report }: { report: Report }) {
               sub={plddtBand(physics.site.plddt)}
               mono
             />
+            {physics.deltaAggregation !== null && (
+              <Stat
+                label="AGGRESCAN Δa4v"
+                value={signed(physics.deltaAggregation, 3)}
+                sub={
+                  physics.deltaAggregation > 0.05
+                    ? 'Higher aggregation propensity'
+                    : physics.deltaAggregation < -0.05
+                      ? 'Lower aggregation propensity'
+                      : 'Minimal aggregation shift'
+                }
+                mono
+              />
+            )}
           </dl>
         </section>
       )}
