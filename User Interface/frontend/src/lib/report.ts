@@ -89,6 +89,14 @@ export interface Report {
   };
 
   coverage: { name: string; found: boolean }[];
+  variantRecords: {
+    litvar: number | null;
+    ensemblPhenotypes: number | null;
+    uniprotAnnotations: number | null;
+    lovdEntries: number | null;
+    clingenId: string | null;
+    clingenHref: string | null;
+  };
   litvarCount: number | null;
   lovd: { found: number | null; relevance: string | null } | null;
 
@@ -394,12 +402,10 @@ export function buildReport(data: AnalyzeResponse): Report {
     })
     .filter((d): d is DiseaseScore => d !== null);
 
-  /* Coverage */
+  /* Coverage (clinical registries only — AlphaMissense & dbSNP are surfaced elsewhere) */
   const summary = asDict(context.evidence_summary) ?? {};
   const coverageMap: [string, string][] = [
     ['ClinVar', 'variant_in_clinvar'],
-    ['AlphaMissense', 'variant_in_alphamissense'],
-    ['dbSNP', 'variant_in_dbsnp'],
     ['ClinGen', 'variant_in_clingenreg'],
     ['LOVD', 'variant_in_lovd'],
   ];
@@ -408,10 +414,16 @@ export function buildReport(data: AnalyzeResponse): Report {
     .map(([name, key]) => ({ name, found: summary[key] === true }));
   const variantCtx = asDict(context.variant_specific_context);
   const litvarCount = num(variantCtx?.litvar_publications) ?? num(summary.variant_literature_count);
+  const ensemblVariantCount =
+    num(variantCtx?.ensembl_variant_phenotypes) ?? num(summary.variant_ensembl_phenotypes);
+  const uniprotVariantCount =
+    num(variantCtx?.uniprot_variant_annotations) ?? num(summary.variant_uniprot_annotations);
   const lovdRaw = asDict(context.lovd);
   const lovd = lovdRaw
     ? { found: num(lovdRaw.variants_found), relevance: str(lovdRaw.clinical_relevance) }
     : null;
+  const clingenId = clingenUrl ? clingenUrl.split('/').pop() ?? clingenUrl : null;
+  const clingenHref = clingenUrl && clingenUrl.startsWith('http') ? clingenUrl : null;
 
   /* Physics */
   const wt = asDict(physics.wild_type) ?? {};
@@ -509,6 +521,14 @@ export function buildReport(data: AnalyzeResponse): Report {
       ensemblTotal: num(ens?.total_associations),
     },
     coverage,
+    variantRecords: {
+      litvar: litvarCount,
+      ensemblPhenotypes: ensemblVariantCount,
+      uniprotAnnotations: uniprotVariantCount,
+      lovdEntries: lovd?.found ?? null,
+      clingenId,
+      clingenHref,
+    },
     litvarCount,
     lovd,
     physics: {

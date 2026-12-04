@@ -26,7 +26,7 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
   const report = useMemo(() => buildReport(data), [data]);
   const [inspector, setInspector] = useState<InspectorSection | null>(null);
 
-  const { verdict, clinvar, physics, papers, reasoning, geneLevel, coverage, retrievedPmids } = report;
+  const { verdict, clinvar, physics, papers, reasoning, geneLevel, variantRecords, retrievedPmids } = report;
   const narrativeParagraphs = reasoning.narrative ? reasoning.narrative.split(/\n{2,}/) : [];
 
   return (
@@ -189,10 +189,67 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
                 </div>
               )}
 
+              {/* Variant-specific records (strictly for this variant, never gene-level) */}
+              <div className="space-y-3 border-t border-line pt-4">
+                <span className="kicker">Variant-specific records · {report.variant} only</span>
+                <dl className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-3">
+                  <div>
+                    <dt className="label">LitVar</dt>
+                    <dd className="mt-0.5 font-mono text-[14px] font-semibold tabular text-ink">
+                      {variantRecords.litvar !== null ? variantRecords.litvar.toLocaleString('en-US') : '—'}
+                    </dd>
+                    <dd className="text-[11.5px] text-ink-faint">publications</dd>
+                  </div>
+                  <div>
+                    <dt className="label">Ensembl (variant)</dt>
+                    <dd className="mt-0.5 font-mono text-[14px] font-semibold tabular text-ink">
+                      {variantRecords.ensemblPhenotypes !== null
+                        ? variantRecords.ensemblPhenotypes.toLocaleString('en-US')
+                        : '—'}
+                    </dd>
+                    <dd className="text-[11.5px] text-ink-faint">phenotype records</dd>
+                  </div>
+                  <div>
+                    <dt className="label">UniProt (variant)</dt>
+                    <dd className="mt-0.5 font-mono text-[14px] font-semibold tabular text-ink">
+                      {variantRecords.uniprotAnnotations !== null
+                        ? variantRecords.uniprotAnnotations.toLocaleString('en-US')
+                        : '—'}
+                    </dd>
+                    <dd className="text-[11.5px] text-ink-faint">curated annotations</dd>
+                  </div>
+                  <div>
+                    <dt className="label">LOVD</dt>
+                    <dd className="mt-0.5 font-mono text-[14px] font-semibold tabular text-ink">
+                      {variantRecords.lovdEntries !== null
+                        ? variantRecords.lovdEntries.toLocaleString('en-US')
+                        : 'Not found'}
+                    </dd>
+                    <dd className="text-[11.5px] text-ink-faint">
+                      {variantRecords.lovdEntries !== null ? 'database entries' : 'no locus record'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="label">ClinGen Registry</dt>
+                    <dd className="mt-0.5 font-mono text-[13.5px] font-semibold text-ink">
+                      {variantRecords.clingenId ? (
+                        <Ext href={variantRecords.clingenHref}>{variantRecords.clingenId}</Ext>
+                      ) : (
+                        'Unregistered'
+                      )}
+                    </dd>
+                    <dd className="text-[11.5px] text-ink-faint">
+                      {variantRecords.clingenId ? 'canonical allele ID' : 'no allele ID'}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+
+              {/* Gene-level associations (explicitly separated from variant-specific counts) */}
               {geneLevel.opentargets.length > 0 && (
-                <div className="space-y-3">
+                <div className="space-y-3 border-t border-line pt-4">
                   <div className="flex items-baseline justify-between gap-2">
-                    <span className="kicker">Open Targets · {report.gene} gene associations</span>
+                    <span className="kicker">Gene-level · {report.gene} overall (Open Targets)</span>
                     {geneLevel.opentargetsTotal !== null && (
                       <span className="font-mono text-[11.5px] text-ink-faint tabular">
                         {geneLevel.opentargetsTotal} validated
@@ -210,20 +267,6 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
                       </li>
                     ))}
                   </ul>
-                </div>
-              )}
-
-              {coverage.length > 0 && (
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-line pt-4 font-mono text-[12px]">
-                  <span className="kicker">Registries</span>
-                  {coverage.map((item) => (
-                    <span
-                      key={item.name}
-                      className={item.found ? 'text-ink' : 'text-ink-faint line-through decoration-line-strong'}
-                    >
-                      {item.name}
-                    </span>
-                  ))}
                 </div>
               )}
             </section>

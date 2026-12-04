@@ -191,7 +191,7 @@ function StructureDetail({ report, pdbContent }: { report: Report; pdbContent: s
 }
 
 function ClinicalDetail({ report }: { report: Report }) {
-  const { clinvar, geneLevel, coverage, lovd, litvarCount, signals } = report;
+  const { clinvar, geneLevel, coverage, variantRecords, lovd, signals } = report;
   const amSignal = signals.find((s) => s.id === 'alphamissense');
 
   return (
@@ -259,39 +259,84 @@ function ClinicalDetail({ report }: { report: Report }) {
         </section>
       )}
 
-      {/* Registry coverage */}
-      {(coverage.length > 0 || lovd || litvarCount !== null) && (
-        <section className="space-y-3">
-          <h2 className="text-[14px] font-semibold text-ink">Database coverage</h2>
-          <div className="rounded-lg border border-line p-4 space-y-3">
-            {coverage.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {coverage.map((item) => (
-                  <span
-                    key={item.name}
-                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12.5px] font-medium ${
-                      item.found
-                        ? 'border-line-strong bg-surface text-ink'
-                        : 'border-line bg-canvas text-ink-faint'
-                    }`}
-                  >
-                    <span className={`h-1.5 w-1.5 rounded-full ${item.found ? 'bg-ink' : 'bg-line-strong'}`} />
-                    {item.name}
-                  </span>
-                ))}
-              </div>
-            )}
-            <dl className="grid grid-cols-2 gap-4 pt-1 text-[13px]">
-              {litvarCount !== null && (
-                <Stat label="LitVar mentions" value={litvarCount.toLocaleString('en-US')} />
-              )}
-              {lovd?.found !== null && lovd?.found !== undefined && (
-                <Stat label="LOVD entries" value={lovd.found.toLocaleString('en-US')} sub={lovd.relevance ?? undefined} />
-              )}
-            </dl>
-          </div>
-        </section>
-      )}
+      {/* Variant-specific records (strictly for this variant) */}
+      <section className="space-y-3">
+        <div>
+          <h2 className="text-[14px] font-semibold text-ink">Variant-specific records</h2>
+          <p className="mt-0.5 text-[12.5px] text-ink-subtle">
+            Counts and registrations specific to {report.gene} {report.variant}.
+          </p>
+        </div>
+        <div className="rounded-lg border border-line p-4 space-y-4">
+          {coverage.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {coverage.map((item) => (
+                <span
+                  key={item.name}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12.5px] font-medium ${
+                    item.found
+                      ? 'border-line-strong bg-surface text-ink'
+                      : 'border-line bg-canvas text-ink-faint'
+                  }`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${item.found ? 'bg-ink' : 'bg-line-strong'}`} />
+                  {item.name}
+                </span>
+              ))}
+            </div>
+          )}
+          <dl className="grid grid-cols-2 gap-4 pt-1 text-[13px] sm:grid-cols-3">
+            <Stat
+              label="LitVar"
+              value={variantRecords.litvar !== null ? variantRecords.litvar.toLocaleString('en-US') : '—'}
+              sub="publications"
+              mono
+            />
+            <Stat
+              label="Ensembl (variant)"
+              value={
+                variantRecords.ensemblPhenotypes !== null
+                  ? variantRecords.ensemblPhenotypes.toLocaleString('en-US')
+                  : '—'
+              }
+              sub="phenotype records"
+              mono
+            />
+            <Stat
+              label="UniProt (variant)"
+              value={
+                variantRecords.uniprotAnnotations !== null
+                  ? variantRecords.uniprotAnnotations.toLocaleString('en-US')
+                  : '—'
+              }
+              sub="curated annotations"
+              mono
+            />
+            <Stat
+              label="LOVD"
+              value={
+                variantRecords.lovdEntries !== null
+                  ? variantRecords.lovdEntries.toLocaleString('en-US')
+                  : 'Not found'
+              }
+              sub={lovd?.relevance ?? (variantRecords.lovdEntries !== null ? 'entries' : 'no locus record')}
+              mono
+            />
+            <Stat
+              label="ClinGen Registry"
+              value={
+                variantRecords.clingenId ? (
+                  <Ext href={variantRecords.clingenHref}>{variantRecords.clingenId}</Ext>
+                ) : (
+                  'Unregistered'
+                )
+              }
+              sub={variantRecords.clingenId ? 'canonical allele ID' : 'no allele ID'}
+              mono
+            />
+          </dl>
+        </div>
+      </section>
 
       {/* Gene-level disease associations */}
       {(geneLevel.opentargets.length > 0 || geneLevel.ensembl.length > 0) && (
