@@ -44,20 +44,24 @@ DEFAULT_OUT_DIR = ROOT / "data" / "benchmarks"
 def resolve_sequence_index(seq: str, resn_list: list[str], position: int, wildtype: str) -> int | None:
     """Map a PDB residue number onto ThermoMPNN's sequence index.
 
-    This follows ``ddgBenchDataset`` for the S669 directory: look the residue
-    number up in ``resn_list``, then if the letter disagrees, shift by the
-    number of gap characters in the parsed sequence.
+    ``alt_parse_PDB`` pads missing residues in ``seq`` with ``'-'`` while
+    ``resn_list`` contains only present residue numbers. Walk ``seq`` to locate
+    the ``k``-th non-gap residue corresponding to ``resn_list.index(str(position))``
+    and verify that ``seq[seq_idx] == wildtype`` without shifting onto adjacent
+    residues on mismatch.
     """
     try:
-        index = resn_list.index(str(position))
+        present_target = resn_list.index(str(position))
     except ValueError:
         return None
-    if index < len(seq) and seq[index] == wildtype:
-        return index
-    gaps = seq.count("-")
-    index = index + gaps if gaps else index + 1
-    if index < len(seq) and seq[index] == wildtype:
-        return index
+
+    present_seen = 0
+    for seq_idx, aa in enumerate(seq):
+        if aa == "-":
+            continue
+        if present_seen == present_target:
+            return seq_idx if aa == wildtype else None
+        present_seen += 1
     return None
 
 

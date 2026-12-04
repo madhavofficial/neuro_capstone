@@ -55,13 +55,18 @@ AA_MAP_REV = {v.upper(): k for k, v in AA_MAP.items()}
 
 def normalize_variant(variant_code):
     """
-    Parses variant code (e.g. A53T or Ala53Thr) and returns (old_aa_1letter, pos, new_aa_1letter).
+    Parses variant code (e.g. A53T, p.A53T, Ala53Thr, p.Ala53Thr, p.(Ala53Thr))
+    and returns (old_aa_1letter, pos, new_aa_1letter).
     Returns None if invalid.
     """
     if not variant_code:
         return None
     
     variant_code = variant_code.strip()
+    if variant_code.lower().startswith("p."):
+        variant_code = variant_code[2:].strip()
+    if variant_code.startswith("(") and variant_code.endswith(")"):
+        variant_code = variant_code[1:-1].strip()
     
     # Try 1-letter code: A53T
     match_1 = re.match(r"^([A-Z])(\d+)([A-Z])$", variant_code.upper())
@@ -161,8 +166,14 @@ def _get_ensembl_protein_ids_from_gene(gene: str) -> list[str]:
         if resp.status_code != 200:
             return []
         data = resp.json()
+        transcripts = sorted(
+            data.get("Transcript", []) or [],
+            key=lambda tr: 0 if (isinstance(tr, dict) and tr.get("is_canonical")) else 1,
+        )
         protein_ids: list[str] = []
-        for tr in data.get("Transcript", []) or []:
+        for tr in transcripts:
+            if not isinstance(tr, dict):
+                continue
             translation = tr.get("Translation")
             if isinstance(translation, dict):
                 tid = translation.get("id")
@@ -225,8 +236,10 @@ def get_genomic_coordinates(gene, old_aa, pos, new_aa, *, uniprot_id: str | None
     if signal_len and signal_len not in offsets:
         offsets.append(signal_len)
 
-    for ident in identifiers:
-        for off in offsets:
+    # Try exact position (off == 0) across all identifiers (gene + canonical ENSPs)
+    # before trying non-zero numbering offsets (+1/-1/signal peptide).
+    for off in offsets:
+        for ident in identifiers:
             p = pos_int + off
             if p <= 0:
                 continue
@@ -292,11 +305,12 @@ def get_alphamissense_sniper(
     # 3. Query MyVariant
     url = "https://myvariant.info/v1/query"
 
-    # MyVariant indexing can vary; try HGVS g. and plain coordinate queries.
-    queries: list[str] = []
-    if mapping.get("ref") and mapping.get("alt"):
-        queries.append(f"chr{chrom}:g.{loc}{mapping['ref']}>{mapping['alt']}")
-    queries.append(f"chr{chrom}:{loc}")
+    # Require allele-specific HGVS query so we never attribute a different SNV/indel
+    # at the same genomic position to the queried amino-acid substitution.
+    if not (mapping.get("ref") and mapping.get("alt")):
+        print("      [WARN] Genomic mapping lacks ref/alt alleles; skipping allele-specific AlphaMissense lookup.")
+        return None
+    queries: list[str] = [f"chr{chrom}:g.{loc}{mapping['ref']}>{mapping['alt']}"]
     
     try:
         hit = None
@@ -308,6 +322,8 @@ def get_alphamissense_sniper(
                 "size": 1,
             }
             resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
+            if resp.status_code != 200:
+                continue
             data = resp.json()
             if "hits" in data and len(data["hits"]) > 0:
                 hit = data["hits"][0]
@@ -336,7 +352,13 @@ def get_alphamissense_sniper(
                 else:
                     final_score = float(raw_score)
                 
-                verdict = "Pathogenic" if final_score > 0.56 else "Benign"
+                # Cheng et al., Science 2023 published AlphaMissense cutoffs
+                if final_score > 0.564:
+                    verdict = "Pathogenic"
+                elif final_score < 0.34:
+                    verdict = "Benign"
+                else:
+                    verdict = "Ambiguous"
                 
                 print(f"      [OK] HIT: AlphaMissense Score {final_score} ({verdict})")
                 return {"score": final_score, "verdict": verdict}
@@ -376,10 +398,10 @@ def get_clinvar_myvariant(
         return None
 
     chrom, loc = mapping["chrom"], mapping["pos"]
-    queries: list[str] = []
-    if mapping.get("ref") and mapping.get("alt"):
-        queries.append(f"chr{chrom}:g.{loc}{mapping['ref']}>{mapping['alt']}")
-    queries.append(f"chr{chrom}:{loc}")
+    if not (mapping.get("ref") and mapping.get("alt")):
+        print("      [INFO]  Genomic mapping lacks ref/alt alleles; skipping allele-specific ClinVar MyVariant lookup.")
+        return None
+    queries: list[str] = [f"chr{chrom}:g.{loc}{mapping['ref']}>{mapping['alt']}"]
 
     print(f"   >> [ClinVar] Querying MyVariant (hg38)...")
 
@@ -394,6 +416,8 @@ def get_clinvar_myvariant(
                 "size": 1,
             }
             resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
+            if resp.status_code != 200:
+                continue
             data = resp.json()
             if "hits" in data and data["hits"]:
                 hit = data["hits"][0]
@@ -443,6 +467,9 @@ def get_clinvar_myvariant(
             "review_status": review_status,
             "conditions": conditions[:10],
             "mapping": mapping,
+            "source": "MyVariant_ClinVar_Exact",
+            "variant_match": True,
+            "scope": "exact_variant",
             "raw": clinvar,
         }
         if sig:
@@ -514,10 +541,13 @@ def get_clinvar_direct(gene: str, variant_code: str, *, uniprot_id: str | None =
                 summaries = summary_resp.json().get("result", {})
 
                 expected_three = f"{AA_MAP.get(old_aa, old_aa)}{pos}{AA_MAP.get(new_aa, new_aa)}".lower()
+                expected_one = f"{old_aa}{pos}{new_aa}".lower()
+                pattern_three = re.compile(rf"(?<![a-z0-9]){re.escape(expected_three)}(?![a-z0-9])")
+                pattern_one = re.compile(rf"(?<![a-z0-9]){re.escape(expected_one)}(?![a-z0-9])")
                 for record_id in summaries.get("uids", []):
                     record = summaries.get(str(record_id), {})
                     record_text = json.dumps(record).lower()
-                    if expected_three not in record_text and variant_code.lower() not in record_text:
+                    if not (pattern_three.search(record_text) or pattern_one.search(record_text)):
                         continue
 
                     classification = record.get("germline_classification", {}) or {}
@@ -780,19 +810,17 @@ def get_dbsnp_rsid(genomic_mapping):
     ref = genomic_mapping.get("ref")
     alt = genomic_mapping.get("alt")
     
-    if not chrom or not pos:
+    if not chrom or not pos or not ref or not alt:
+        if chrom and pos:
+            print(f"      [INFO]  Genomic mapping lacks ref/alt alleles; skipping allele-specific dbSNP lookup at chr{chrom}:{pos}.")
         return None
     
-    print(f"   >> [dbSNP] Querying NCBI dbSNP for chr{chrom}:{pos}...")
+    print(f"   >> [dbSNP] Querying NCBI dbSNP for chr{chrom}:g.{pos}{ref}>{alt}...")
     
     try:
-        # Method 1: Try MyVariant.info for dbSNP data (fastest and most reliable)
+        # Method 1: Try MyVariant.info for allele-specific dbSNP data
         myvariant_url = "https://myvariant.info/v1/query"
-        
-        queries = []
-        if ref and alt:
-            queries.append(f"chr{chrom}:g.{pos}{ref}>{alt}")
-        queries.append(f"chr{chrom}:{pos}")
+        queries = [f"chr{chrom}:g.{pos}{ref}>{alt}"]
         
         for query in queries:
             params = {
@@ -853,11 +881,13 @@ def get_dbsnp_rsid(genomic_mapping):
                         for annot in allele_annot:
                             clinical_annot = annot.get("clinical", [])
                             for clin in clinical_annot:
-                                if "rs" in str(clin):
-                                    # Found an rsID reference
-                                    print(f"      [OK] dbSNP: Found via Variation Services API")
+                                rs_match = re.search(r"\b(rs\d+)\b", str(clin))
+                                if rs_match:
+                                    rs_id = rs_match.group(1)
+                                    print(f"      [OK] dbSNP: Found {rs_id} via Variation Services API")
                                     return {
                                         "source": "NCBI_Variation_Services_API",
+                                        "rsid": rs_id,
                                         "chromosome": chrom,
                                         "position": pos,
                                         "reference": ref,
@@ -865,33 +895,7 @@ def get_dbsnp_rsid(genomic_mapping):
                                         "variation_data": data
                                     }
         
-        # Method 3: Try E-utilities as last resort fallback
-        search_params = {
-            "db": "snp",
-            "term": f"{chrom}[Chromosome] AND {pos}[Base Position]",
-            "retmode": "json",
-            "retmax": "3",
-            "tool": "NeuroCapstone",
-            "email": "research@example.com"
-        }
-        
-        search_resp = requests.get(CLINVAR_ESEARCH, params=search_params, timeout=10)
-        if search_resp.status_code == 200:
-            search_data = search_resp.json()
-            id_list = search_data.get("esearchresult", {}).get("idlist", [])
-            
-            if id_list:
-                rs_id = f"rs{id_list[0]}"
-                print(f"      [OK] dbSNP: Found {rs_id} via E-utilities")
-                return {
-                    "source": "NCBI_dbSNP_via_Eutilities",
-                    "rsid": rs_id,
-                    "chromosome": chrom,
-                    "position": pos,
-                    "snp_id": id_list[0]
-                }
-        
-        print(f"      [INFO]  No dbSNP records found at chr{chrom}:{pos}")
+        print(f"      [INFO]  No allele-specific dbSNP records found at chr{chrom}:g.{pos}{ref}>{alt}")
         return None
         
     except Exception as e:
@@ -1009,9 +1013,15 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
     
     results["variant_ids_tried"] = ids_to_try
     
-    # 1) LitVar2 - literature count
+    # 1) LitVar2 - literature count (require gene + exact variant token match)
     try:
-        for query in [f"{gene} {variant_code}", variant_code]:
+        canonical_one = f"{old_aa}{pos}{new_aa}".upper()
+        canonical_three = f"{AA_MAP.get(old_aa, old_aa)}{pos}{AA_MAP.get(new_aa, new_aa)}".upper()
+        gene_pat = re.compile(rf"(?<![A-Z0-9]){re.escape(gene.upper())}(?![A-Z0-9])")
+        var_pat = re.compile(
+            rf"(?<![A-Z0-9])(?:{re.escape(canonical_one)}|{re.escape(canonical_three)})(?![A-Z0-9])"
+        )
+        for query in [f"{gene} {canonical_one}"]:
             litvar_resp = requests.get(
                 LITVAR_URL,
                 params={"query": query},
@@ -1021,11 +1031,12 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
             if litvar_resp.status_code == 200:
                 litvar_data = litvar_resp.json()
                 if isinstance(litvar_data, list) and litvar_data:
-                    # Check if any result matches our variant
+                    # Check if any result matches our exact gene + variant
                     for item in litvar_data:
                         name = str(item.get("name", "")).upper()
-                        # Match by variant code or protein notation
-                        if variant_code.upper() in name or (gene.upper() in name and pos in name):
+                        item_gene = str(item.get("gene", "")).upper()
+                        gene_matches = bool(gene_pat.search(name)) or item_gene == gene.upper()
+                        if gene_matches and var_pat.search(name):
                             # Correct field name is 'pmids_count' (with 's')
                             pub_count = item.get("pmids_count", 0)
                             if pub_count and pub_count > results["litvar_publications"]:
@@ -1034,8 +1045,7 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
                                     results["sources_with_hits"].append("LitVar")
                             break
     except Exception as e:
-        # Silently continue if LitVar fails
-        pass
+        logger.warning("LitVar2 query failed for %s %s: %s", gene, variant_code, e)
     
     # 2) UniProt variant annotations
     try:
@@ -1059,8 +1069,8 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
                     alt_seq = feat.get("alternativeSequence", {})
                     orig = alt_seq.get("originalSequence", "") if isinstance(alt_seq, dict) else ""
                     alts = alt_seq.get("alternativeSequences", []) if isinstance(alt_seq, dict) else []
-                    # Match check
-                    if orig == old_aa or any(a == new_aa for a in alts):
+                    # Match check: both WT and mutant AA must match
+                    if orig == old_aa and any(a == new_aa for a in alts):
                         variant_count += 1
             results["uniprot_variant_annotations"] = variant_count
             if variant_count > 0 and "UniProt" not in results["sources_with_hits"]:
@@ -1068,10 +1078,12 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
     except Exception:
         pass
     
-    # 3) Ensembl variation phenotypes (if we have rs ID or can query)
-    if genomic_mapping:
+    # 3) Ensembl variation phenotypes (require ref/alt for allele-specific matching)
+    if genomic_mapping and genomic_mapping.get("ref") and genomic_mapping.get("alt"):
         try:
             chrom, gpos = genomic_mapping["chrom"], genomic_mapping["pos"]
+            req_ref = genomic_mapping["ref"]
+            req_alt = genomic_mapping["alt"]
             # Try to get rsID from Ensembl overlap
             overlap_url = f"https://rest.ensembl.org/overlap/region/human/{chrom}:{gpos}-{gpos}"
             overlap_resp = requests.get(
@@ -1086,23 +1098,30 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
                     if not isinstance(v, dict):
                         continue
                     vid = v.get("id")
-                    if vid and vid.startswith("rs"):
-                        # Query phenotypes for this rsID
-                        pheno_url = f"https://rest.ensembl.org/variation/human/{vid}"
-                        pheno_resp = requests.get(
-                            pheno_url,
-                            params={"phenotypes": 1},
-                            headers=HEADERS,
-                            timeout=10
-                        )
-                        if pheno_resp.status_code == 200:
-                            pheno_data = pheno_resp.json()
-                            phenotypes = pheno_data.get("phenotypes", [])
-                            if phenotypes:
-                                results["ensembl_variant_phenotypes"] = len(phenotypes)
-                                if "Ensembl" not in results["sources_with_hits"]:
-                                    results["sources_with_hits"].append("Ensembl")
-                        break
+                    if not (vid and vid.startswith("rs")):
+                        continue
+                    # Require exact single-base allele match
+                    if v.get("start") != gpos or v.get("end") != gpos:
+                        continue
+                    alleles = v.get("alleles") or []
+                    if req_alt not in alleles or req_ref not in alleles:
+                        continue
+                    # Query phenotypes for this rsID
+                    pheno_url = f"https://rest.ensembl.org/variation/human/{vid}"
+                    pheno_resp = requests.get(
+                        pheno_url,
+                        params={"phenotypes": 1},
+                        headers=HEADERS,
+                        timeout=10
+                    )
+                    if pheno_resp.status_code == 200:
+                        pheno_data = pheno_resp.json()
+                        phenotypes = pheno_data.get("phenotypes", [])
+                        if phenotypes:
+                            results["ensembl_variant_phenotypes"] = len(phenotypes)
+                            if "Ensembl" not in results["sources_with_hits"]:
+                                results["sources_with_hits"].append("Ensembl")
+                    break
         except Exception:
             pass
     
@@ -1143,10 +1162,16 @@ def fetch_all_context(protein_name, variant_input=None):
         
         am_data = get_alphamissense_sniper(gene, variant_input, genomic_mapping=genomic_mapping, uniprot_id=uid)
         
-        # Try both ClinVar approaches for better coverage - direct first for pathogenic variants
+        # Try direct ClinVar first; if it only returned gene-level coverage (not an
+        # exact variant match), try MyVariant for an exact variant ClinVar record
+        # before falling back to the gene-level coverage record.
         clinvar_data = get_clinvar_direct(gene, variant_input, uniprot_id=uid)
-        if not clinvar_data:
-            clinvar_data = get_clinvar_myvariant(gene, variant_input, genomic_mapping=genomic_mapping, uniprot_id=uid)
+        if not clinvar_data or clinvar_data.get("variant_match") is not True:
+            myvariant_clinvar = get_clinvar_myvariant(
+                gene, variant_input, genomic_mapping=genomic_mapping, uniprot_id=uid
+            )
+            if myvariant_clinvar:
+                clinvar_data = myvariant_clinvar
         
         # NEW: Additional clinical databases for comprehensive coverage
         lovd_data = get_lovd_variants(gene, variant_input)
@@ -1204,7 +1229,7 @@ def fetch_all_context(protein_name, variant_input=None):
             "variant_in_clingenreg": clingenreg_data is not None,
             "variant_in_dbsnp": dbsnp_data is not None,
             "total_clinical_databases": sum([
-                1 if clinvar_data else 0,
+                1 if (clinvar_data and clinvar_data.get("variant_match") is True) else 0,
                 1 if lovd_data else 0, 
                 1 if clingenreg_data else 0,
                 1 if dbsnp_data else 0
