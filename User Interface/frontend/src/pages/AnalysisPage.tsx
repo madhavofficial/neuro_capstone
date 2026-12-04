@@ -1,13 +1,9 @@
-﻿import { useEffect, useState } from 'react';
-import { AlertCircle, Clock, RotateCcw } from 'lucide-react';
-import { analyzeVariant } from '../api/client';
+﻿import { AlertCircle, Clock, RotateCcw } from 'lucide-react';
 import QueryBar from '../components/QueryBar';
 import ReportWorkspace from '../components/report/ReportWorkspace';
 import { VERDICT_STYLE } from '../components/ui';
-import { loadRecent, saveRecent, type RecentAnalysis } from '../lib/recent';
-import { buildReport } from '../lib/report';
+import { useAnalysis } from '../context/AnalysisContext';
 import { EXAMPLE_QUERIES, type VariantQuery } from '../lib/variantQuery';
-import type { AnalyzeResponse } from '../types';
 
 const PIPELINE_STAGES = [
   'AlphaFold wild-type structure & residue verification',
@@ -17,50 +13,7 @@ const PIPELINE_STAGES = [
 ];
 
 export default function AnalysisPage() {
-  const [loading, setLoading] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
-  const [error, setError] = useState<string | null>(null);
-  const [data, setData] = useState<AnalyzeResponse | null>(null);
-  const [activeQuery, setActiveQuery] = useState<VariantQuery | null>(null);
-  const [recent, setRecent] = useState<RecentAnalysis[]>(() => loadRecent());
-
-  useEffect(() => {
-    if (!loading) return;
-    setElapsed(0);
-    const id = window.setInterval(() => setElapsed((s) => s + 1), 1000);
-    return () => window.clearInterval(id);
-  }, [loading]);
-
-  const runQuery = async (query: VariantQuery) => {
-    setActiveQuery(query);
-    setLoading(true);
-    setError(null);
-    setData(null);
-
-    try {
-      const result = await analyzeVariant(query);
-      setData(result);
-      const summary = buildReport(result);
-      saveRecent({
-        gene: result.gene,
-        variant: result.variant,
-        verdict: summary.verdict.type,
-        headline: summary.verdict.headline,
-        at: Date.now(),
-      });
-      setRecent(loadRecent());
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unexpected error while running the pipeline.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const resetToHome = () => {
-    setData(null);
-    setError(null);
-    setActiveQuery(null);
-  };
+  const { loading, elapsed, error, data, activeQuery, recent, runQuery, resetToHome } = useAnalysis();
 
   const queryString = activeQuery ? `${activeQuery.gene} ${activeQuery.variant}` : '';
 
@@ -110,7 +63,7 @@ export default function AnalysisPage() {
                     onClick={() => runQuery({ gene: item.gene, variant: item.variant })}
                     className="flex w-full items-center justify-between gap-4 py-3 text-left transition-colors hover:bg-tint/50"
                   >
-                    <span className="flex items-center gap-2.5">
+                    <span className="flex shrink-0 items-center gap-2.5">
                       <span
                         aria-hidden
                         className={`h-2 w-2 rounded-full ${VERDICT_STYLE[item.verdict].rule}`}
@@ -119,7 +72,7 @@ export default function AnalysisPage() {
                         {item.gene} {item.variant}
                       </span>
                     </span>
-                    <span className="font-serif text-[14.5px] text-ink-subtle">{item.headline}</span>
+                    <span className="truncate font-serif text-[14.5px] text-ink-subtle">{item.headline}</span>
                   </button>
                 </li>
               ))}
