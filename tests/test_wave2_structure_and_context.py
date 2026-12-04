@@ -228,7 +228,8 @@ class TestFetchContextWave2(unittest.TestCase):
         def fake_vep(hgvs: str):
             called_hgvs.append(hgvs)
             if hgvs == "ENSP0001:p.Ala53Thr":
-                return {"seq_region_name": "4", "start": 89828149, "allele_string": "C/T"}
+                # Simulate minus-strand gene (SNCA): VEP returns G/A with strand=-1
+                return {"seq_region_name": "4", "start": 89828149, "strand": -1, "allele_string": "G/A"}
             return None
 
         with (
@@ -239,6 +240,9 @@ class TestFetchContextWave2(unittest.TestCase):
 
         self.assertIsNotNone(mapping)
         self.assertEqual(mapping["hgvs"], "ENSP0001:p.Ala53Thr")
+        # Minus-strand G/A must be complemented to forward GRCh38 C>T
+        self.assertEqual(mapping["ref"], "C")
+        self.assertEqual(mapping["alt"], "T")
         # Must try SNCA at off=0 then ENSP0001 at off=0, NEVER SNCA at off=+1 first
         self.assertEqual(called_hgvs, ["SNCA:p.Ala53Thr", "ENSP0001:p.Ala53Thr"])
 
@@ -251,13 +255,13 @@ class TestFetchContextWave2(unittest.TestCase):
         mapping = {"chrom": "4", "pos": 100, "ref": "C", "alt": "T"}
         for score, expected_verdict in [(0.80, "Pathogenic"), (0.45, "Ambiguous"), (0.15, "Benign")]:
             fake_resp = mock.MagicMock(status_code=200)
-            fake_resp.json.return_value = {"hits": [{"alphamissense": {"score": score}}]}
+            fake_resp.json.return_value = {"_id": "chr4:g.100C>T", "alphamissense": {"score": score}}
             with mock.patch.object(fetch_context.requests, "get", return_value=fake_resp) as mock_get:
                 res = fetch_context.get_alphamissense_sniper("SNCA", "A53T", genomic_mapping=mapping)
             self.assertEqual(res, {"score": score, "verdict": expected_verdict})
-            # Verify only allele-specific HGVS query was sent
+            # Verify exact allele /v1/variant/{hgvs_id} endpoint was called
             self.assertEqual(mock_get.call_count, 1)
-            self.assertEqual(mock_get.call_args.kwargs["params"]["q"], "chr4:g.100C>T")
+            self.assertTrue(mock_get.call_args.args[0].endswith("/v1/variant/chr4:g.100C>T"))
 
     def test_clinvar_direct_word_boundary_and_myvariant_fallback_wiring(self):
         # ClinVar direct gene-level fallback must NOT block MyVariant exact lookup
@@ -350,9 +354,25 @@ class TestFetchContextWave2(unittest.TestCase):
         self.assertEqual(res["uniprot_variant_annotations"], 0)
         self.assertEqual(res["sources_with_hits"], [])
 
+        # Real LitVar2 shape: gene is a list ['SNCA'] and name is 'p.A53T'
+        litvar_real = mock.MagicMock(status_code=200)
+        litvar_real.json.return_value = [
+            {"gene": ["SNCA"], "name": "p.A53T", "hgvs": "p.A53T", "pmids_count": 4944},
+        ]
+
+        def fake_get_real_lv(url, **kwargs):
+            if "litvar2" in url:
+                return litvar_real
+            return mock.MagicMock(status_code=404)
+
+        with mock.patch.object(fetch_context.requests, "get", side_effect=fake_get_real_lv):
+            res_lv = fetch_context.get_variant_specific_context("SNCA", "A53T", "P37840", genomic_mapping=None)
+        self.assertEqual(res_lv["litvar_publications"], 4944)
+        self.assertIn("LitVar", res_lv["sources_with_hits"])
+
     def test_dbsnp_variation_api_rejects_prose_rs_and_extracts_real_rsid(self):
-        myvariant_empty = mock.MagicMock(status_code=200)
-        myvariant_empty.json.return_value = {"hits": []}
+        myvariant_empty = mock.MagicMock(status_code=404)
+        myvariant_empty.json.return_value = {"notfound": True}
 
         # Contains "disorders" (contains substring "rs"!) but NO rsID
         var_api_prose = mock.MagicMock(status_code=200)

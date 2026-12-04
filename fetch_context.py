@@ -261,6 +261,13 @@ def get_genomic_coordinates(gene, old_aa, pos, new_aa, *, uniprot_id: str | None
             if isinstance(allele_string, str) and "/" in allele_string:
                 ref, alt = allele_string.split("/", 1)
                 if ref and alt and len(ref) == 1 and len(alt) == 1:
+                    # Ensembl VEP returns allele_string on the transcript strand when
+                    # strand == -1; complement to forward GRCh38 reference strand so
+                    # MyVariant, dbSNP, and Ensembl overlap allele lookups match.
+                    if res.get("strand") == -1:
+                        comp = {"A": "T", "T": "A", "C": "G", "G": "C"}
+                        ref = comp.get(ref.upper(), ref.upper())
+                        alt = comp.get(alt.upper(), alt.upper())
                     mapping["ref"] = ref
                     mapping["alt"] = alt
 
@@ -302,32 +309,28 @@ def get_alphamissense_sniper(
 
     print(f"   >> [Sniper] Querying MyVariant Cloud at chr{chrom}:{loc} (hg38)...")
     
-    # 3. Query MyVariant
-    url = "https://myvariant.info/v1/query"
-
-    # Require allele-specific HGVS query so we never attribute a different SNV/indel
+    # 3. Query MyVariant exact variant endpoint (/v1/variant/{hgvs_id})
+    # Require allele-specific HGVS ID so we never attribute a different SNV/indel
     # at the same genomic position to the queried amino-acid substitution.
     if not (mapping.get("ref") and mapping.get("alt")):
         print("      [WARN] Genomic mapping lacks ref/alt alleles; skipping allele-specific AlphaMissense lookup.")
         return None
-    queries: list[str] = [f"chr{chrom}:g.{loc}{mapping['ref']}>{mapping['alt']}"]
+    hgvs_id = f"chr{chrom}:g.{loc}{mapping['ref']}>{mapping['alt']}"
+    url = f"https://myvariant.info/v1/variant/{hgvs_id}"
     
     try:
         hit = None
-        for q in queries:
-            params = {
-                "q": q,
-                "fields": "alphamissense,dbnsfp.alphamissense",
-                "assembly": "hg38",
-                "size": 1,
-            }
-            resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
-            if resp.status_code != 200:
-                continue
+        params = {
+            "fields": "alphamissense,dbnsfp.alphamissense",
+            "assembly": "hg38",
+        }
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
+        if resp.status_code == 200:
             data = resp.json()
-            if "hits" in data and len(data["hits"]) > 0:
-                hit = data["hits"][0]
-                break
+            if isinstance(data, list) and data:
+                hit = data[0]
+            elif isinstance(data, dict) and not data.get("notfound"):
+                hit = data
 
         if hit:
             
@@ -401,27 +404,24 @@ def get_clinvar_myvariant(
     if not (mapping.get("ref") and mapping.get("alt")):
         print("      [INFO]  Genomic mapping lacks ref/alt alleles; skipping allele-specific ClinVar MyVariant lookup.")
         return None
-    queries: list[str] = [f"chr{chrom}:g.{loc}{mapping['ref']}>{mapping['alt']}"]
+    hgvs_id = f"chr{chrom}:g.{loc}{mapping['ref']}>{mapping['alt']}"
 
     print(f"   >> [ClinVar] Querying MyVariant (hg38)...")
 
-    url = "https://myvariant.info/v1/query"
+    url = f"https://myvariant.info/v1/variant/{hgvs_id}"
     try:
         hit = None
-        for q in queries:
-            params = {
-                "q": q,
-                "fields": "clinvar,dbnsfp.clinvar",
-                "assembly": "hg38",
-                "size": 1,
-            }
-            resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
-            if resp.status_code != 200:
-                continue
+        params = {
+            "fields": "clinvar,dbnsfp.clinvar",
+            "assembly": "hg38",
+        }
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
+        if resp.status_code == 200:
             data = resp.json()
-            if "hits" in data and data["hits"]:
-                hit = data["hits"][0]
-                break
+            if isinstance(data, list) and data:
+                hit = data[0]
+            elif isinstance(data, dict) and not data.get("notfound"):
+                hit = data
 
         if not hit:
             print("      [INFO]  No ClinVar record found.")
@@ -818,52 +818,48 @@ def get_dbsnp_rsid(genomic_mapping):
     print(f"   >> [dbSNP] Querying NCBI dbSNP for chr{chrom}:g.{pos}{ref}>{alt}...")
     
     try:
-        # Method 1: Try MyVariant.info for allele-specific dbSNP data
-        myvariant_url = "https://myvariant.info/v1/query"
-        queries = [f"chr{chrom}:g.{pos}{ref}>{alt}"]
-        
-        for query in queries:
-            params = {
-                "q": query,
-                "fields": "dbsnp,dbnsfp.dbsnp",
-                "assembly": "hg38",
-                "size": 1
-            }
-            
-            resp = requests.get(myvariant_url, params=params, headers=HEADERS, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                hits = data.get("hits", [])
-                if hits:
-                    hit = hits[0]
-                    # Extract dbSNP information
-                    dbsnp_data = hit.get("dbsnp")
-                    rsid = None
-                    
-                    if dbsnp_data:
-                        if isinstance(dbsnp_data, dict):
-                            rsid = dbsnp_data.get("rsid")
-                        elif isinstance(dbsnp_data, str) and dbsnp_data.startswith("rs"):
-                            rsid = dbsnp_data
-                    
-                    # Also check _id field which often contains rsID
-                    if not rsid:
-                        hit_id = hit.get("_id", "")
-                        if hit_id.startswith("rs"):
-                            rsid = hit_id
-                    
-                    if rsid:
-                        print(f"      [OK] dbSNP: Found {rsid}")
-                        return {
-                            "source": "NCBI_dbSNP_via_MyVariant",
-                            "rsid": rsid,
-                            "chromosome": chrom,
-                            "position": pos,
-                            "reference": ref,
-                            "alternative": alt,
-                            "dbsnp_data": dbsnp_data,
-                            "query_used": query
-                        }
+        # Method 1: Try MyVariant.info exact variant endpoint (/v1/variant/{hgvs_id})
+        hgvs_id = f"chr{chrom}:g.{pos}{ref}>{alt}"
+        myvariant_url = f"https://myvariant.info/v1/variant/{hgvs_id}"
+        params = {
+            "fields": "dbsnp,dbnsfp.dbsnp",
+            "assembly": "hg38",
+        }
+        resp = requests.get(myvariant_url, params=params, headers=HEADERS, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            hit = None
+            if isinstance(data, list) and data:
+                hit = data[0]
+            elif isinstance(data, dict) and not data.get("notfound"):
+                hit = data
+            if isinstance(hit, dict):
+                dbsnp_data = hit.get("dbsnp")
+                rsid = None
+
+                if dbsnp_data:
+                    if isinstance(dbsnp_data, dict):
+                        rsid = dbsnp_data.get("rsid")
+                    elif isinstance(dbsnp_data, str) and dbsnp_data.startswith("rs"):
+                        rsid = dbsnp_data
+
+                if not rsid:
+                    hit_id = hit.get("_id", "")
+                    if isinstance(hit_id, str) and hit_id.startswith("rs"):
+                        rsid = hit_id
+
+                if rsid:
+                    print(f"      [OK] dbSNP: Found {rsid}")
+                    return {
+                        "source": "NCBI_dbSNP_via_MyVariant",
+                        "rsid": rsid,
+                        "chromosome": chrom,
+                        "position": pos,
+                        "reference": ref,
+                        "alternative": alt,
+                        "dbsnp_data": dbsnp_data,
+                        "query_used": hgvs_id
+                    }
         
         # Method 2: Try NCBI Variation Services API directly (proper endpoint)
         # Using the /vcf/{chrom}/{pos}/{ref}/{alts}/contextuals endpoint from API docs
@@ -1033,10 +1029,20 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
                 if isinstance(litvar_data, list) and litvar_data:
                     # Check if any result matches our exact gene + variant
                     for item in litvar_data:
+                        if not isinstance(item, dict):
+                            continue
                         name = str(item.get("name", "")).upper()
-                        item_gene = str(item.get("gene", "")).upper()
-                        gene_matches = bool(gene_pat.search(name)) or item_gene == gene.upper()
-                        if gene_matches and var_pat.search(name):
+                        hgvs_val = str(item.get("hgvs", "")).upper()
+                        raw_gene = item.get("gene")
+                        if isinstance(raw_gene, list):
+                            gene_list = [str(g).upper() for g in raw_gene]
+                        elif raw_gene is not None:
+                            gene_list = [str(raw_gene).upper()]
+                        else:
+                            gene_list = []
+                        gene_matches = bool(gene_pat.search(name)) or (gene.upper() in gene_list)
+                        var_matches = bool(var_pat.search(name) or var_pat.search(hgvs_val))
+                        if gene_matches and var_matches:
                             # Correct field name is 'pmids_count' (with 's')
                             pub_count = item.get("pmids_count", 0)
                             if pub_count and pub_count > results["litvar_publications"]:
