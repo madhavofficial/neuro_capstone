@@ -217,9 +217,12 @@ def fetch_literature_json(
     _require_literature_runtime()
     _ensure_dir(literature_dir)
 
+    from assemble_payload import canonical_target_id
+
     query = _literature_query(gene, variant)
     url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-    output_path = os.path.join(literature_dir, f"{gene}_{variant}_corpus.json")
+    target_id = canonical_target_id(gene, variant)
+    output_path = os.path.join(literature_dir, f"{target_id}_corpus.json")
 
     cached_papers: list[dict] = []
     if os.path.exists(output_path):
@@ -317,8 +320,19 @@ def fetch_literature_json(
         )
         return output_path
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(papers, f, indent=4, ensure_ascii=False)
+    import tempfile
+
+    base_dir = os.path.dirname(output_path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=base_dir, suffix=".json.tmp")
+    os.close(fd)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(papers, f, indent=4, ensure_ascii=False)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
     if last_fetch_error is not None:
         print(
@@ -381,7 +395,10 @@ def process_literature_json(gene: str, variant: str, *, literature_dir: str = "d
     _require_literature_runtime()
     _ensure_dir(literature_dir)
 
-    input_path = os.path.join(literature_dir, f"{gene}_{variant}_corpus.json")
+    from assemble_payload import canonical_target_id
+
+    target_id = canonical_target_id(gene, variant)
+    input_path = os.path.join(literature_dir, f"{target_id}_corpus.json")
     if not os.path.exists(input_path):
         raise RuntimeError(f"Literature corpus not found: {input_path}")
 
@@ -421,9 +438,19 @@ def process_literature_json(gene: str, variant: str, *, literature_dir: str = "d
                 }
             )
 
-    output_path = os.path.join(literature_dir, f"{gene}_{variant}_chunked_corpus.json")
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(chunked_data, f, indent=4, ensure_ascii=False)
+    import tempfile
+
+    output_path = os.path.join(literature_dir, f"{target_id}_chunked_corpus.json")
+    fd, tmp_path = tempfile.mkstemp(dir=literature_dir, suffix=".json.tmp")
+    os.close(fd)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(chunked_data, f, indent=4, ensure_ascii=False)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
     return output_path
 
 

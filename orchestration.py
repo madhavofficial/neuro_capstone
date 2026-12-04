@@ -346,56 +346,62 @@ def run_full_pipeline(
     logger.info("=" * 70)
 
     try:
-        # Phase 1: Fetch Literature
-        if 1 not in skip_phases:
-            corpus_path = phase_1_fetch_literature(gene, variant, clinical_context=clinical_context)
-        else:
-            logger.info("[SKIP]  Skipping Phase 1")
-            corpus_path = f"data/literature/{gene}_{variant}_corpus.json"
+        import vector_engine as _ve
 
-        # Phase 2: Process Literature
-        if 2 not in skip_phases:
-            chunked_path = phase_2_process_literature(gene, variant, corpus_path)
-        else:
-            logger.info("[SKIP]  Skipping Phase 2")
-            chunked_path = corpus_path
+        target_id = _ve._safe_target_id(gene, variant)
+        with _ve.target_lock(gene, variant):
+            # Phase 1: Fetch Literature
+            if 1 not in skip_phases:
+                corpus_path = phase_1_fetch_literature(gene, variant, clinical_context=clinical_context)
+            else:
+                logger.info("[SKIP]  Skipping Phase 1")
+                corpus_path = os.path.join("data", "literature", f"{target_id}_corpus.json")
 
-        # Phase 3: Vector Engine (with keyword safety-net hints)
-        _rag_status = "NULL_RESULTS"   # updated below based on retrieval outcome
-        if 3 not in skip_phases:
-            try:
-                ranked_results = phase_3_vector_engine(
-                    gene, variant, query, keyword_boost_hints=keyword_boost_hints
-                )
-                _rag_status = "SUCCESS" if ranked_results else "NULL_RESULTS"
-            except Exception as e3:
-                if type(e3).__name__ == "EmptyCorpusError":
-                    _rag_status = "NULL_RESULTS"
-                    logger.info(f"[INFO]  Phase 3 retrieval found 0 chunks (NULL_RESULTS): {e3}")
-                else:
-                    err_msg = str(e3).lower()
-                    _rag_status = "TIMEOUT_ERROR" if "timeout" in err_msg else "NULL_RESULTS"
-                    logger.warning(f"[WARN]  Phase 3 retrieval issue ({_rag_status}): {e3}")
+            # Phase 2: Process Literature
+            if 2 not in skip_phases:
+                chunked_path = phase_2_process_literature(gene, variant, corpus_path)
+            else:
+                logger.info("[SKIP]  Skipping Phase 2")
+                chunked_path = corpus_path
+
+            # Phase 3: Vector Engine (with keyword safety-net hints)
+            _rag_status = "NULL_RESULTS"   # updated below based on retrieval outcome
+            if 3 not in skip_phases:
+                try:
+                    ranked_results = phase_3_vector_engine(
+                        gene, variant, query, keyword_boost_hints=keyword_boost_hints
+                    )
+                    _rag_status = "SUCCESS" if ranked_results else "NULL_RESULTS"
+                except Exception as e3:
+                    if type(e3).__name__ == "EmptyCorpusError":
+                        _rag_status = "NULL_RESULTS"
+                        logger.info(f"[INFO]  Phase 3 retrieval found 0 chunks (NULL_RESULTS): {e3}")
+                    else:
+                        err_msg = str(e3).lower()
+                        _rag_status = "TIMEOUT_ERROR" if "timeout" in err_msg else "NULL_RESULTS"
+                        logger.warning(f"[WARN]  Phase 3 retrieval issue ({_rag_status}): {e3}")
+                    ranked_results = []
+            else:
+                logger.info("[SKIP]  Skipping Phase 3")
                 ranked_results = []
-        else:
-            logger.info("[SKIP]  Skipping Phase 3")
-            ranked_results = []
 
-        # Phase 4: Assemble Payload (physics_vector + rag_status enable confidence matrix)
-        if 4 not in skip_phases:
-            payload = phase_4_assemble_payload(
-                query, ranked_results, confidence_threshold,
-                physics_vector=physics_dict,
-                rag_status=_rag_status,
-                clinical_context=clinical_context,
-            )
-        else:
-            logger.info("[SKIP]  Skipping Phase 4")
-            payload = {
-                "status": "skipped",
-                "query": query,
-                "evidence": []
-            }
+            # Phase 4: Assemble Payload (target-specific output path to avoid cross-target overwrites)
+            if 4 not in skip_phases:
+                payload_output_path = os.path.join("data", "payloads", f"{target_id}_payload.json")
+                payload = phase_4_assemble_payload(
+                    query, ranked_results, confidence_threshold,
+                    output_path=payload_output_path,
+                    physics_vector=physics_dict,
+                    rag_status=_rag_status,
+                    clinical_context=clinical_context,
+                )
+            else:
+                logger.info("[SKIP]  Skipping Phase 4")
+                payload = {
+                    "status": "skipped",
+                    "query": query,
+                    "evidence": []
+                }
 
         logger.info("=" * 70)
         logger.info("[OK] PIPELINE COMPLETE")

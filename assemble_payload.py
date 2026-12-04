@@ -33,9 +33,31 @@ Key responsibilities:
                            (legacy code-path, kept for compatibility)
 """
 
+import hashlib
 import json
 import os
+import re
 from typing import List, Dict, Any, Optional, Tuple
+
+_SAFE_GENE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+_SAFE_VARIANT_RE = re.compile(r"^[A-Za-z0-9._*+-]{1,64}$")
+
+
+def canonical_target_id(gene: str, variant: str) -> str:
+    """Validate (gene, variant) and return a collision-free, filesystem-safe target ID."""
+    g = str(gene or "").strip()
+    v = str(variant or "").strip()
+    if (
+        not _SAFE_GENE_RE.match(g)
+        or not _SAFE_VARIANT_RE.match(v)
+        or ".." in g
+        or ".." in v
+    ):
+        raise ValueError(
+            f"Invalid gene or variant identifier for filesystem path: gene={gene!r}, variant={variant!r}"
+        )
+    pair_hash = hashlib.sha256(json.dumps([g, v]).encode("utf-8")).hexdigest()[:12]
+    return f"{g}_{v}_{pair_hash}"
 
 
 # ── General configuration ──────────────────────────────────────────────────────
@@ -586,12 +608,21 @@ def assemble_payload(
 # ──────────────────────────────────────────────────────────────────────────────
 
 def save_payload(payload: Dict[str, Any], output_path: str = OUTPUT_PATH) -> str:
-    """Persist payload to JSON file; returns path written."""
-    output_dir = os.path.dirname(output_path)
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
+    """Persist payload to JSON file atomically; returns path written."""
+    import tempfile
+
+    output_dir = os.path.dirname(output_path) or "."
+    os.makedirs(output_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=output_dir, suffix=".json.tmp")
+    os.close(fd)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
     return output_path
 
 

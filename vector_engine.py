@@ -1,9 +1,22 @@
 import os
+import re
 import json
+import hashlib
 import logging
+import tempfile
+import threading
+import uuid
+import weakref
+from collections import OrderedDict
+from contextlib import contextmanager
 import numpy as np
-import faiss
 import torch
+import faiss
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows fallback: in-process lock still applies
 
 from sentence_transformers import SentenceTransformer, CrossEncoder
 
@@ -26,6 +39,93 @@ _CROSS_ENCODER = None
 _INDEX = None
 _METADATA = None
 _CURRENT_TARGET = None  # To track which gene_variant is currently loaded
+_MODEL_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+_TARGET_BUILD_LOCKS: "weakref.WeakValueDictionary[str, threading.RLock]" = weakref.WeakValueDictionary()
+_THREAD_LOCK_STATE = threading.local()
+MAX_CACHED_TARGETS = 16
+_TARGET_CACHE: "OrderedDict[str, tuple]" = OrderedDict()  # target_id -> (index, metadata, corpus_digest)
+
+from assemble_payload import canonical_target_id as _safe_target_id
+
+
+@contextmanager
+def _target_lock(target_id: str):
+    """Acquire a re-entrant in-process weak-ref lock and a cross-process POSIX file lock."""
+    with _CACHE_LOCK:
+        tlock = _TARGET_BUILD_LOCKS.get(target_id)
+        if tlock is None:
+            tlock = threading.RLock()
+            _TARGET_BUILD_LOCKS[target_id] = tlock
+
+    depths = getattr(_THREAD_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _THREAD_LOCK_STATE.depths = depths
+
+    with tlock:
+        depth = depths.get(target_id, 0)
+        depths[target_id] = depth + 1
+        lock_file = None
+        try:
+            if depth == 0 and fcntl is not None:
+                lock_dir = os.path.join(_get_faiss_dir(), ".locks")
+                os.makedirs(lock_dir, exist_ok=True)
+                lock_path = os.path.join(lock_dir, f"{target_id}.lock")
+                lock_file = open(lock_path, "a+")
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            if lock_file is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_file.close()
+            new_depth = depths.get(target_id, 1) - 1
+            if new_depth <= 0:
+                depths.pop(target_id, None)
+            else:
+                depths[target_id] = new_depth
+
+
+@contextmanager
+def target_lock(gene: str, variant: str):
+    """Public per-target lock for serializing fetch -> chunk -> index -> retrieve."""
+    tid = _safe_target_id(gene, variant)
+    with _target_lock(tid):
+        yield
+
+
+def _corpus_digest(corpus) -> str:
+    canonical = json.dumps(corpus, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _atomic_write_json(path: str, payload) -> None:
+    base_dir = os.path.dirname(path) or "."
+    os.makedirs(base_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=base_dir, suffix=".json.tmp")
+    os.close(fd)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def _put_cached_target(target_id: str, index, metadata, corpus_digest: str) -> None:
+    """Insert or refresh target in bounded LRU cache (caller must hold _CACHE_LOCK)."""
+    global _INDEX, _METADATA, _CURRENT_TARGET
+    _TARGET_CACHE[target_id] = (index, metadata, corpus_digest)
+    _TARGET_CACHE.move_to_end(target_id)
+    while len(_TARGET_CACHE) > MAX_CACHED_TARGETS:
+        _TARGET_CACHE.popitem(last=False)
+    _INDEX = index
+    _METADATA = metadata
+    _CURRENT_TARGET = target_id
 
 TOP_K_RETRIEVAL = 100   # bi-encoder candidate pool (wider recall net)
 TOP_K_FINAL     = 5     # cross-encoder survivors kept in payload
@@ -37,11 +137,12 @@ def _get_faiss_dir():
 
 def _get_paths(gene, variant):
     base_dir = _get_faiss_dir()
-    prefix = f"{gene}_{variant}"
+    prefix = _safe_target_id(gene, variant)
     return {
         "embeddings": os.path.join(base_dir, f"{prefix}_embeddings.npy"),
         "index": os.path.join(base_dir, f"{prefix}_index.bin"),
-        "metadata": os.path.join(base_dir, f"{prefix}_metadata.json")
+        "metadata": os.path.join(base_dir, f"{prefix}_metadata.json"),
+        "manifest": os.path.join(base_dir, f"{prefix}_manifest.json"),
     }
 
 def _select_device():
@@ -61,12 +162,14 @@ def load_models():
 def get_models():
     global _BI_ENCODER, _CROSS_ENCODER
     if _BI_ENCODER is None or _CROSS_ENCODER is None:
-        _BI_ENCODER, _CROSS_ENCODER = load_models()
+        with _MODEL_LOCK:
+            if _BI_ENCODER is None or _CROSS_ENCODER is None:
+                _BI_ENCODER, _CROSS_ENCODER = load_models()
     return _BI_ENCODER, _CROSS_ENCODER
 
 def _get_chunked_corpus_path(gene, variant):
-    filename = f"{gene}_{variant}_chunked_corpus.json"
-    return os.path.join("data/literature", filename)
+    prefix = _safe_target_id(gene, variant)
+    return os.path.join("data/literature", f"{prefix}_chunked_corpus.json")
 
 def load_corpus(gene, variant):
     data_path = _get_chunked_corpus_path(gene, variant)
@@ -93,9 +196,23 @@ def create_embeddings(bi_encoder, corpus):
 
 def save_embeddings(gene, variant, embeddings, corpus):
     paths = _get_paths(gene, variant)
-    np.save(paths["embeddings"], embeddings)
-    with open(paths["metadata"], "w", encoding="utf-8") as f:
-        json.dump(corpus, f, indent=2)
+    base_dir = os.path.dirname(paths["embeddings"]) or "."
+
+    # Atomic .npy write
+    fd, tmp_npy = tempfile.mkstemp(dir=base_dir, suffix=".npy.tmp")
+    os.close(fd)
+    try:
+        with open(tmp_npy, "wb") as f:
+            np.save(f, embeddings)
+        os.replace(tmp_npy, paths["embeddings"])
+    except Exception:
+        if os.path.exists(tmp_npy):
+            os.remove(tmp_npy)
+        raise
+
+    # Atomic metadata JSON write
+    _atomic_write_json(paths["metadata"], corpus)
+
     logger.info(f"Saved embeddings and metadata for {gene} {variant}")
 
 def build_faiss_index(gene, variant, embeddings):
@@ -112,7 +229,18 @@ def build_faiss_index(gene, variant, embeddings):
     dim = embeddings.shape[1]
     index = faiss.IndexFlatIP(dim)  # cosine similarity
     index.add(embeddings)
-    faiss.write_index(index, paths["index"])
+
+    base_dir = os.path.dirname(paths["index"]) or "."
+    fd, tmp_idx = tempfile.mkstemp(dir=base_dir, suffix=".bin.tmp")
+    os.close(fd)
+    try:
+        faiss.write_index(index, tmp_idx)
+        os.replace(tmp_idx, paths["index"])
+    except Exception:
+        if os.path.exists(tmp_idx):
+            os.remove(tmp_idx)
+        raise
+
     logger.info(f"Built and saved FAISS index for {gene} {variant}")
     return index
 
@@ -128,14 +256,34 @@ def load_index_and_metadata(gene, variant):
 
 def get_index_and_metadata(gene, variant):
     global _INDEX, _METADATA, _CURRENT_TARGET
-    target_id = f"{gene}_{variant}"
-    
-    if _INDEX is None or _METADATA is None or _CURRENT_TARGET != target_id:
+    target_id = _safe_target_id(gene, variant)
+
+    with _CACHE_LOCK:
+        cached = _TARGET_CACHE.get(target_id)
+        if cached is not None:
+            index, metadata, _ = cached
+            _TARGET_CACHE.move_to_end(target_id)
+            _INDEX, _METADATA, _CURRENT_TARGET = index, metadata, target_id
+            return index, metadata
+
+        if _INDEX is not None and _METADATA is not None and _CURRENT_TARGET == target_id:
+            return _INDEX, _METADATA
+
+    with _target_lock(target_id):
+        with _CACHE_LOCK:
+            cached = _TARGET_CACHE.get(target_id)
+            if cached is not None:
+                index, metadata, _ = cached
+                _TARGET_CACHE.move_to_end(target_id)
+                _INDEX, _METADATA, _CURRENT_TARGET = index, metadata, target_id
+                return index, metadata
+
         logger.info(f"Loading index and metadata for {target_id}...")
-        _INDEX, _METADATA = load_index_and_metadata(gene, variant)
-        _CURRENT_TARGET = target_id
-        
-    return _INDEX, _METADATA
+        index, metadata = load_index_and_metadata(gene, variant)
+        digest = _corpus_digest(metadata)
+        with _CACHE_LOCK:
+            _put_cached_target(target_id, index, metadata, digest)
+        return index, metadata
 
 def retrieve_candidates(query, bi_encoder, index, metadata):
     if index.ntotal == 0 or not metadata:
@@ -146,6 +294,11 @@ def retrieve_candidates(query, bi_encoder, index, metadata):
         [query],
         normalize_embeddings=True
     )
+
+    if query_embedding.ndim != 2 or query_embedding.shape[1] != index.d:
+        raise ValueError(
+            f"Query embedding dimension ({query_embedding.shape}) does not match FAISS index dimension ({index.d})."
+        )
 
     scores, indices = index.search(query_embedding, min(TOP_K_RETRIEVAL, index.ntotal))
     results = []
@@ -238,33 +391,102 @@ def retrieve_evidence(gene, variant, query, keyword_boost_hints=None):
     final_results = rerank(query, candidates, cross_encoder, keyword_boost_hints=keyword_boost_hints)
     return final_results
 
-def setup_pipeline(gene, variant):
+def _write_manifest(gene, variant, corpus_digest: str, chunk_count: int, index_dim: int) -> None:
+    """Atomically publish generation manifest ONLY after both metadata and FAISS index are ready."""
+    paths = _get_paths(gene, variant)
+    manifest = {
+        "model_name": MODEL_NAME,
+        "corpus_sha256": corpus_digest,
+        "chunk_count": chunk_count,
+        "index_dim": int(index_dim),
+        "generation": uuid.uuid4().hex,
+    }
+    _atomic_write_json(paths["manifest"], manifest)
+
+
+def _load_matching_cached_index(gene, variant, corpus, corpus_digest: str):
+    """Return (index, metadata) from disk only if the committed generation manifest,
+    encoder identity, corpus digest, index dimensions, and metadata all match."""
+    paths = _get_paths(gene, variant)
+    if not (
+        os.path.isfile(paths["manifest"])
+        and os.path.isfile(paths["index"])
+        and os.path.isfile(paths["metadata"])
+    ):
+        return None
+    try:
+        with open(paths["manifest"], "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("model_name") != MODEL_NAME
+            or manifest.get("corpus_sha256") != corpus_digest
+            or manifest.get("chunk_count") != len(corpus)
+        ):
+            return None
+        index, metadata = load_index_and_metadata(gene, variant)
+        if (
+            index.ntotal == len(corpus)
+            and index.d == manifest.get("index_dim")
+            and metadata == corpus
+        ):
+            return index, metadata
+    except Exception:
+        return None
+    return None
+
+
+def setup_pipeline(gene, variant, force_rebuild: bool = False):
     """
-    Builds or updates the vector store for a target gene and variant.
+    Builds or reuses the vector store for a target gene and variant.
+    Serialized per target (in-process + POSIX file lock) across corpus load and artifact commit.
+    Publishes a generation manifest only after embeddings, metadata, and FAISS index are ready.
 
     Raises:
         EmptyCorpusError: If the corpus has 0 chunks (literature fetch failed).
         FileNotFoundError: If the chunked corpus file does not exist.
     """
-    global _INDEX, _METADATA, _CURRENT_TARGET
+    target_id = _safe_target_id(gene, variant)
 
-    corpus = load_corpus(gene, variant)
+    with _target_lock(target_id):
+        corpus = load_corpus(gene, variant)
 
-    if not corpus:
-        raise EmptyCorpusError(
-            f"Chunked corpus for {gene} {variant} contains 0 chunks; "
-            "no literature passages were retrieved."
-        )
+        if not corpus:
+            raise EmptyCorpusError(
+                f"Chunked corpus for {gene} {variant} contains 0 chunks; "
+                "no literature passages were retrieved."
+            )
 
-    bi_encoder, _ = get_models()
+        digest = _corpus_digest(corpus)
 
-    embeddings = create_embeddings(bi_encoder, corpus)
-    save_embeddings(gene, variant, embeddings, corpus)
+        if not force_rebuild:
+            with _CACHE_LOCK:
+                cached = _TARGET_CACHE.get(target_id)
+                if cached is not None:
+                    idx, meta, cached_digest = cached
+                    if cached_digest == digest and idx.ntotal == len(corpus) and meta == corpus:
+                        _put_cached_target(target_id, idx, meta, digest)
+                        logger.info(f"Reusing in-memory FAISS index for {gene} {variant} ({len(corpus)} chunks)")
+                        return
 
-    _INDEX = build_faiss_index(gene, variant, embeddings)
-    _METADATA = corpus
-    _CURRENT_TARGET = f"{gene}_{variant}"
-    logger.info(f"Setup complete for {gene} {variant}")
+            disk_cached = _load_matching_cached_index(gene, variant, corpus, digest)
+            if disk_cached is not None:
+                index, metadata = disk_cached
+                with _CACHE_LOCK:
+                    _put_cached_target(target_id, index, metadata, digest)
+                logger.info(f"Reusing cached on-disk FAISS index for {gene} {variant} ({len(corpus)} chunks)")
+                return
+
+        bi_encoder, _ = get_models()
+
+        embeddings = create_embeddings(bi_encoder, corpus)
+        save_embeddings(gene, variant, embeddings, corpus)
+
+        index = build_faiss_index(gene, variant, embeddings)
+        _write_manifest(gene, variant, digest, len(corpus), index.d)
+        with _CACHE_LOCK:
+            _put_cached_target(target_id, index, corpus, digest)
+        logger.info(f"Setup complete for {gene} {variant}")
 
 
 
