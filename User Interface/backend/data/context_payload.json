@@ -2,6 +2,10 @@
   "status": "SUCCESS",
   "confidence_matrix": {
     "physics_engine": "HEURISTIC",
+<<<<<<< Updated upstream
+=======
+    "thermompnn_status": "SCORED",
+>>>>>>> Stashed changes
     "literature_rag": "SUCCESS",
     "clinical_context": "UNAVAILABLE",
     "clinical_context_scope": "UNAVAILABLE",
@@ -45,5 +49,48 @@
       "score": 0.8034107685089111,
       "score_type": "raw_cross_encoder_score"
     }
+<<<<<<< Updated upstream
   ]
+=======
+  ],
+  "site_description": {
+    "note": "These values are not a measured folding effect and not proof of pathogenicity.",
+    "exposure": {
+      "value": "Partially Exposed",
+      "label": "wild-type measurement"
+    },
+    "sasa": {
+      "value": 10.87,
+      "label": "wild-type measurement"
+    },
+    "secondary_structure": {
+      "value": "Unknown",
+      "label": "wild-type measurement"
+    },
+    "plddt_confidence": {
+      "value": 89.12,
+      "label": "wild-type measurement"
+    },
+    "delta_volume": {
+      "value": -54.0,
+      "label": "amino-acid table lookup"
+    },
+    "delta_hydrophobicity": {
+      "value": -5.4,
+      "label": "amino-acid table lookup"
+    },
+    "delta_charge": {
+      "value": 0,
+      "label": "amino-acid table lookup"
+    },
+    "delta_aggregation": {
+      "value": -0.1558,
+      "label": "amino-acid table lookup"
+    }
+  },
+  "thermompnn": {
+    "status": "scored",
+    "monomer_ddg": -2.8427
+  }
+>>>>>>> Stashed changes
 }
