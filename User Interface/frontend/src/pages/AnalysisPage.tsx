@@ -1,8 +1,9 @@
-﻿import { AlertCircle, Clock, RotateCcw } from 'lucide-react';
+﻿import { AlertCircle, Clock, History, RotateCcw } from 'lucide-react';
 import QueryBar from '../components/QueryBar';
 import ReportWorkspace from '../components/report/ReportWorkspace';
 import { VERDICT_STYLE } from '../components/ui';
 import { useAnalysis } from '../context/AnalysisContext';
+import { formatRelativeAge, type CachedAnalysis } from '../lib/cache';
 import { EXAMPLE_QUERIES, type VariantQuery } from '../lib/variantQuery';
 
 const PIPELINE_STAGES = [
@@ -13,7 +14,21 @@ const PIPELINE_STAGES = [
 ];
 
 export default function AnalysisPage() {
-  const { loading, elapsed, error, data, activeQuery, recent, runQuery, resetToHome } = useAnalysis();
+  const {
+    loading,
+    elapsed,
+    error,
+    data,
+    activeQuery,
+    recent,
+    pendingCachePrompt,
+    cachedSavedAt,
+    runQuery,
+    acceptCachedPrompt,
+    rerunCachedPrompt,
+    dismissCachePrompt,
+    resetToHome,
+  } = useAnalysis();
 
   const queryString = activeQuery ? `${activeQuery.gene} ${activeQuery.variant}` : '';
 
@@ -32,8 +47,16 @@ export default function AnalysisPage() {
           </p>
         </header>
 
-        <div className="mt-8">
+        <div className="mt-8 space-y-4">
           <QueryBar onSubmit={runQuery} />
+          {pendingCachePrompt && (
+            <CachePromptBanner
+              cached={pendingCachePrompt}
+              onUseCached={acceptCachedPrompt}
+              onRerun={rerunCachedPrompt}
+              onDismiss={dismissCachePrompt}
+            />
+          )}
         </div>
 
         {/* Example queries */}
@@ -94,6 +117,15 @@ export default function AnalysisPage() {
         onClear={resetToHome}
       />
 
+      {pendingCachePrompt && (
+        <CachePromptBanner
+          cached={pendingCachePrompt}
+          onUseCached={acceptCachedPrompt}
+          onRerun={rerunCachedPrompt}
+          onDismiss={dismissCachePrompt}
+        />
+      )}
+
       {loading && activeQuery && <LoadingView query={activeQuery} elapsed={elapsed} />}
 
       {error && !loading && (
@@ -115,7 +147,7 @@ export default function AnalysisPage() {
 
           <div className="flex flex-wrap gap-2">
             {activeQuery && (
-              <button type="button" onClick={() => runQuery(activeQuery)} className="btn-primary">
+              <button type="button" onClick={() => runQuery(activeQuery, { force: true })} className="btn-primary">
                 <RotateCcw aria-hidden className="h-3.5 w-3.5" />
                 Retry
               </button>
@@ -127,8 +159,75 @@ export default function AnalysisPage() {
         </section>
       )}
 
-      {data && !loading && <ReportWorkspace data={data} />}
+      {data && !loading && (
+        <div className="space-y-4">
+          {cachedSavedAt !== null && activeQuery && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-y border-line bg-tint/50 px-4 py-2 text-[12.5px] text-ink-muted">
+              <span className="inline-flex items-center gap-2">
+                <History aria-hidden className="h-3.5 w-3.5 text-ink-subtle" />
+                Showing cached dossier saved {formatRelativeAge(cachedSavedAt)}.
+              </span>
+              <button
+                type="button"
+                onClick={() => runQuery(activeQuery, { force: true })}
+                className="inline-flex items-center gap-1.5 font-mono text-[11.5px] font-medium text-ink underline decoration-line-strong underline-offset-4 hover:decoration-ink"
+              >
+                <RotateCcw aria-hidden className="h-3 w-3" />
+                Re-run live
+              </button>
+            </div>
+          )}
+          <ReportWorkspace data={data} />
+        </div>
+      )}
     </div>
+  );
+}
+
+function CachePromptBanner({
+  cached,
+  onUseCached,
+  onRerun,
+  onDismiss,
+}: {
+  cached: CachedAnalysis;
+  onUseCached: () => void;
+  onRerun: () => void;
+  onDismiss: () => void;
+}) {
+  return (
+    <section
+      role="region"
+      aria-label="Cached dossier available"
+      className="flex flex-wrap items-center justify-between gap-4 border-y border-line-strong bg-surface px-4 py-3.5"
+    >
+      <div className="min-w-0 space-y-0.5">
+        <p className="kicker text-ink">Cached dossier available</p>
+        <p className="text-[13.5px] text-ink-muted">
+          <span className="font-mono font-semibold text-ink">
+            {cached.query.gene} {cached.query.variant}
+          </span>{' '}
+          was run {formatRelativeAge(cached.savedAt)}. Reuse the saved result instantly or run the full pipeline again?
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" onClick={onUseCached} className="btn-primary">
+          <History aria-hidden className="h-3.5 w-3.5" />
+          Use cached result
+        </button>
+        <button type="button" onClick={onRerun} className="btn-secondary">
+          <RotateCcw aria-hidden className="h-3.5 w-3.5" />
+          Re-run pipeline
+        </button>
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="px-2 py-1 font-mono text-[11.5px] text-ink-faint transition-colors hover:text-ink"
+        >
+          Cancel
+        </button>
+      </div>
+    </section>
   );
 }
 

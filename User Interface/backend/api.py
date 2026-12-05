@@ -375,6 +375,27 @@ def build_evidence_synthesis(
                     + "."
                 )
 
+    uniprot_var = context.get("uniprot_variant")
+
+    if (
+        isinstance(uniprot_var, dict)
+        and uniprot_var.get("variant_match") is True
+        and uniprot_var.get("classification")
+    ):
+        u_fid = uniprot_var.get("feature_id") or "UniProt"
+        u_cls = uniprot_var.get("classification")
+        u_diseases = [
+            str(d).strip()
+            for d in (uniprot_var.get("diseases") or [])
+            if str(d).strip()
+        ]
+        disease_clause = (
+            f" associated with {', '.join(u_diseases[:3])}" if u_diseases else ""
+        )
+        clinical_parts.append(
+            f"UniProt curated variant record ({u_fid}) classifies this variant as {u_cls}{disease_clause}."
+        )
+
     alphamissense = context.get(
         "alphamissense_sniper"
     )

@@ -127,28 +127,103 @@ def get_protein_metadata(query):
 # ==========================================
 # 2️⃣ SNIPER LAYER: AlphaMissense (API Sniper)
 # ==========================================
-def _get_uniprot_signal_peptide_length(uniprot_id: str) -> int:
+def _fetch_uniprot_entry(uniprot_id: str) -> dict | None:
+    """Best-effort fetch of full UniProtKB JSON entry for a primary accession."""
+    if not uniprot_id:
+        return None
+    try:
+        resp = requests.get(f"{UNIPROT_ENTRY_URL}{uniprot_id}.json", headers=HEADERS, timeout=10)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _extract_feature_bounds(feat: dict) -> tuple[int | None, int | None]:
+    """Return (start, end) integer residue positions from a UniProt feature dict."""
+    loc = feat.get("location") or {}
+    if not isinstance(loc, dict):
+        return None, None
+    raw_start = loc.get("start")
+    raw_end = loc.get("end")
+    start = raw_start.get("value") if isinstance(raw_start, dict) else raw_start
+    end = raw_end.get("value") if isinstance(raw_end, dict) else raw_end
+    start_int = int(start) if isinstance(start, (int, float)) and not isinstance(start, bool) else None
+    end_int = int(end) if isinstance(end, (int, float)) and not isinstance(end, bool) else None
+    return start_int, end_int
+
+
+def extract_uniprot_mature_chain_offsets(uniprot_data: dict | None) -> list[dict]:
+    """Extract cleaved mature-chain residue numbering offsets from UniProt features.
+
+    Checks Initiator methionine (INIT_MET), Signal / Signal peptide (SIGNAL),
+    Propeptide (PROPEP), and mature Chain start > 1 (CHAIN).
+    Returns a deduplicated list of ``{"offset": int, "source": str}`` where
+    ``mature_pos = canonical_pos + offset`` (offsets are negative, e.g. -1 for
+    SOD1 cleaved initiator Met, -20 for TTR 20-aa signal peptide).
+    """
+    if not isinstance(uniprot_data, dict):
+        return []
+    features = uniprot_data.get("features") or []
+    if not isinstance(features, list):
+        return []
+
+    offsets: list[dict] = []
+    seen: set[int] = set()
+
+    def _add(offset_val: int, source: str) -> None:
+        if offset_val < 0 and offset_val not in seen:
+            seen.add(offset_val)
+            offsets.append({"offset": offset_val, "source": source})
+
+    signal_end = 0
+    for feat in features:
+        if not isinstance(feat, dict):
+            continue
+        ftype = str(feat.get("type") or "").strip().lower()
+        start, end = _extract_feature_bounds(feat)
+        if start is None or end is None or end < start:
+            continue
+
+        if ftype in {"initiator methionine", "init_met"}:
+            desc = str(feat.get("description") or "").lower()
+            if not desc or "removed" in desc or "cleaved" in desc:
+                _add(-(end - start + 1), "INIT_MET")
+        elif ftype in {"signal", "signal peptide"}:
+            if start == 1:
+                signal_end = max(signal_end, end)
+            _add(-(end - start + 1), "SIGNAL")
+        elif ftype in {"propeptide", "propep"}:
+            # Cumulative cleavage if propeptide starts at 1 or immediately follows signal
+            if start == 1 or (signal_end > 0 and start <= signal_end + 1):
+                _add(-end, "PROPEP")
+            else:
+                _add(-(end - start + 1), "PROPEP")
+        elif ftype == "chain" and start > 1:
+            _add(-(start - 1), "CHAIN")
+
+    return offsets
+
+
+def _get_uniprot_signal_peptide_length(uniprot_id: str, uniprot_data: dict | None = None) -> int:
     """Best-effort signal peptide length from UniProt features.
 
     Returns 0 if unknown/unavailable.
     """
-    if not uniprot_id:
+    data = uniprot_data if isinstance(uniprot_data, dict) else _fetch_uniprot_entry(uniprot_id)
+    if not isinstance(data, dict):
         return 0
-    try:
-        resp = requests.get(f"{UNIPROT_ENTRY_URL}{uniprot_id}.json", headers=HEADERS, timeout=10)
-        if resp.status_code != 200:
-            return 0
-        data = resp.json()
-        for feat in data.get("features", []) or []:
-            if feat.get("type") != "Signal peptide":
-                continue
-            loc = feat.get("location") or {}
-            start = (loc.get("start") or {}).get("value")
-            end = (loc.get("end") or {}).get("value")
-            if isinstance(start, int) and isinstance(end, int) and end >= start:
-                return int(end - start + 1)
-    except Exception:
-        return 0
+    for feat in data.get("features", []) or []:
+        if not isinstance(feat, dict):
+            continue
+        ftype = str(feat.get("type") or "").strip().lower()
+        if ftype not in {"signal", "signal peptide"}:
+            continue
+        start, end = _extract_feature_bounds(feat)
+        if start is not None and end is not None and end >= start:
+            return int(end - start + 1)
     return 0
 
 
@@ -194,7 +269,8 @@ def _get_ensembl_protein_ids_from_gene(gene: str) -> list[str]:
 
 def _query_vep_hgvs(hgvs: str):
     url = f"{VEP_URL}{hgvs}"
-    resp = requests.get(url, headers=HEADERS, timeout=10)
+    params = {"hgvs": 1, "canonical": 1, "mane": 1, "appris": 1, "tsl": 1}
+    resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
     if resp.status_code != 200:
         return None
     data = resp.json()
@@ -207,12 +283,217 @@ def _query_vep_hgvs(hgvs: str):
     return None
 
 
-def get_genomic_coordinates(gene, old_aa, pos, new_aa, *, uniprot_id: str | None = None):
+def extract_vep_isoform_aliases(
+    vep_record: dict | None,
+    gene: str,
+    old_aa: str,
+    pos: int,
+    new_aa: str,
+    *,
+    max_aliases: int = 5,
+) -> list[str]:
+    """Extract major isoform 1-letter protein aliases from Ensembl VEP transcript consequences.
+
+    Prioritizes MANE Select / MANE Plus Clinical, Ensembl canonical, and TSL1/APPRIS
+    protein-coding transcripts so clinically used isoform coordinates (e.g. MAPT S669L ->
+    S744L, S352L) are captured without flooding downstream queries.
+    """
+    if not isinstance(vep_record, dict):
+        return []
+    consequences = vep_record.get("transcript_consequences") or []
+    if not isinstance(consequences, list):
+        return []
+
+    gene_upper = str(gene or "").strip().upper()
+    canonical_code = f"{old_aa}{pos}{new_aa}".upper()
+    scored: list[tuple[tuple[int, int, int, int], str]] = []
+
+    for idx, tc in enumerate(consequences):
+        if not isinstance(tc, dict):
+            continue
+        tc_gene = str(tc.get("gene_symbol") or "").strip().upper()
+        if gene_upper and tc_gene and tc_gene != gene_upper:
+            continue
+        biotype = str(tc.get("biotype") or "").strip().lower()
+        if biotype and biotype != "protein_coding":
+            continue
+        hgvsp = str(tc.get("hgvsp") or "")
+        if not hgvsp:
+            continue
+        m = re.search(r"p\.([A-Za-z]{3})(\d+)([A-Za-z]{3})\b", hgvsp)
+        if not m:
+            continue
+        wt3, iso_pos_str, mut3 = m.groups()
+        wt1 = AA_MAP_REV.get(wt3.upper())
+        mut1 = AA_MAP_REV.get(mut3.upper())
+        if wt1 != old_aa.upper() or mut1 != new_aa.upper():
+            continue
+        iso_code = f"{wt1}{int(iso_pos_str)}{mut1}"
+        if iso_code == canonical_code:
+            continue
+
+        is_mane = 0 if (tc.get("mane_select") or tc.get("mane_plus_clinical")) else 1
+        is_canonical = 0 if tc.get("canonical") == 1 else 1
+        tsl_raw = tc.get("tsl")
+        tsl_rank = 0 if tsl_raw == 1 else 1
+        appris = str(tc.get("appris") or "").upper()
+        if appris.startswith("P"):
+            appris_rank = 0
+        elif appris.startswith("A"):
+            appris_rank = 1
+        else:
+            appris_rank = 2
+
+        scored.append(((is_mane, is_canonical, tsl_rank, appris_rank, idx), iso_code))
+
+    scored.sort(key=lambda pair: pair[0])
+    aliases: list[str] = []
+    seen: set[str] = set()
+    for _, code in scored:
+        if code not in seen:
+            seen.add(code)
+            aliases.append(code)
+            if len(aliases) >= max_aliases:
+                break
+    return aliases
+
+
+def extract_clingen_isoform_aliases(
+    clingenreg_data: dict | None,
+    old_aa: str,
+    pos: int,
+    new_aa: str,
+    *,
+    max_aliases: int = 5,
+) -> list[str]:
+    """Extract protein isoform aliases from ClinGen Allele Registry transcriptAlleles."""
+    if not isinstance(clingenreg_data, dict):
+        return []
+    raw = clingenreg_data.get("raw_data")
+    if not isinstance(raw, dict):
+        return []
+    transcript_alleles = raw.get("transcriptAlleles") or []
+    if not isinstance(transcript_alleles, list):
+        return []
+
+    canonical_code = f"{old_aa}{pos}{new_aa}".upper()
+    aliases: list[str] = []
+    seen: set[str] = set()
+    for ta in transcript_alleles:
+        if not isinstance(ta, dict):
+            continue
+        pe = ta.get("proteinEffect") or {}
+        if not isinstance(pe, dict):
+            continue
+        hgvs_p = str(pe.get("hgvs") or "")
+        m = re.search(r"p\.([A-Za-z]{3})(\d+)([A-Za-z]{3})\b", hgvs_p)
+        if not m:
+            continue
+        wt3, iso_pos_str, mut3 = m.groups()
+        wt1 = AA_MAP_REV.get(wt3.upper())
+        mut1 = AA_MAP_REV.get(mut3.upper())
+        if wt1 != old_aa.upper() or mut1 != new_aa.upper():
+            continue
+        code = f"{wt1}{int(iso_pos_str)}{mut1}"
+        if code != canonical_code and code not in seen:
+            seen.add(code)
+            aliases.append(code)
+            if len(aliases) >= max_aliases:
+                break
+    return aliases
+
+
+def build_variant_protein_aliases(
+    variant_code: str,
+    *,
+    uniprot_data: dict | None = None,
+    genomic_mapping: dict | None = None,
+    clingenreg_data: dict | None = None,
+) -> dict:
+    """Build mature-chain and isoform protein variant aliases for literature & RAG retrieval.
+
+    Examples:
+      - SOD1 V8E (cleaved initiator Met, offset -1) -> mature_chain_aliases=['V7E']
+      - TTR V50M (20-aa signal peptide, offset -20) -> mature_chain_aliases=['V30M']
+      - MAPT S669L (VEP/ClinGen isoforms) -> isoform_aliases=['S744L', 'S352L', ...]
+    """
+    parsed = normalize_variant(variant_code)
+    if not parsed:
+        return {
+            "canonical": variant_code or "",
+            "mature_chain_aliases": [],
+            "isoform_aliases": [],
+            "all_aliases": [variant_code] if variant_code else [],
+            "all_aliases_3letter": [],
+            "mature_chain_offsets": [],
+        }
+
+    old_aa, pos_str, new_aa = parsed
+    pos_int = int(pos_str)
+    canonical_1 = f"{old_aa}{pos_int}{new_aa}"
+
+    # 1. Mature-chain aliases from UniProt cleaved peptides (INIT_MET, SIGNAL, PROPEP, CHAIN)
+    mature_offsets = extract_uniprot_mature_chain_offsets(uniprot_data)
+    mature_aliases: list[str] = []
+    for entry in mature_offsets:
+        shifted_pos = pos_int + int(entry["offset"])
+        if shifted_pos >= 1 and shifted_pos != pos_int:
+            alias = f"{old_aa}{shifted_pos}{new_aa}"
+            if alias not in mature_aliases:
+                mature_aliases.append(alias)
+
+    # 2. Isoform aliases from VEP genomic_mapping + ClinGen Allele Registry
+    isoform_aliases: list[str] = []
+    if isinstance(genomic_mapping, dict):
+        for alias in genomic_mapping.get("isoform_aliases") or []:
+            if isinstance(alias, str) and alias and alias != canonical_1 and alias not in isoform_aliases:
+                isoform_aliases.append(alias)
+    for alias in extract_clingen_isoform_aliases(clingenreg_data, old_aa, pos_int, new_aa):
+        if alias != canonical_1 and alias not in isoform_aliases:
+            isoform_aliases.append(alias)
+
+    # Combine 1-letter aliases (canonical first, then mature-chain, then isoforms)
+    all_aliases = list(dict.fromkeys([canonical_1] + mature_aliases + isoform_aliases))
+
+    # Build 3-letter & HGVS forms for every alias
+    all_aliases_3letter: list[str] = []
+    for code in all_aliases:
+        p_code = normalize_variant(code)
+        if not p_code:
+            continue
+        w1, p_s, m1 = p_code
+        w3 = AA_MAP.get(w1, "")
+        m3 = AA_MAP.get(m1, "")
+        if w3 and m3:
+            all_aliases_3letter.append(f"{w3}{p_s}{m3}")
+            all_aliases_3letter.append(f"p.{w3}{p_s}{m3}")
+    all_aliases_3letter = list(dict.fromkeys(all_aliases_3letter))
+
+    return {
+        "canonical": canonical_1,
+        "mature_chain_aliases": mature_aliases,
+        "isoform_aliases": isoform_aliases,
+        "all_aliases": all_aliases,
+        "all_aliases_3letter": all_aliases_3letter,
+        "mature_chain_offsets": mature_offsets,
+    }
+
+
+def get_genomic_coordinates(
+    gene,
+    old_aa,
+    pos,
+    new_aa,
+    *,
+    uniprot_id: str | None = None,
+    uniprot_data: dict | None = None,
+):
     """
     Helper: Converts a protein-level mutation into hg38 genomic coordinates.
 
     Returns a dict with at least: {chrom, pos}. When Ensembl VEP provides alleles,
-    also includes {ref, alt} for more precise downstream queries.
+    also includes {ref, alt} for more precise downstream queries, plus any
+    ``isoform_aliases`` extracted from VEP transcript consequences.
     """
     print(f"   >>  [Mapping] Converting {gene} {old_aa}{pos}{new_aa} to Genome Coordinates...")
 
@@ -232,7 +513,7 @@ def get_genomic_coordinates(gene, old_aa, pos, new_aa, *, uniprot_id: str | None
     identifiers.extend(ensp_ids[:3])
 
     offsets: list[int] = [0, 1, -1]
-    signal_len = _get_uniprot_signal_peptide_length(uniprot_id) if uniprot_id else 0
+    signal_len = _get_uniprot_signal_peptide_length(uniprot_id, uniprot_data=uniprot_data) if uniprot_id else 0
     if signal_len and signal_len not in offsets:
         offsets.append(signal_len)
 
@@ -270,6 +551,10 @@ def get_genomic_coordinates(gene, old_aa, pos, new_aa, *, uniprot_id: str | None
                         alt = comp.get(alt.upper(), alt.upper())
                     mapping["ref"] = ref
                     mapping["alt"] = alt
+
+            isoform_aliases = extract_vep_isoform_aliases(res, gene, old_aa, pos_int, new_aa)
+            if isoform_aliases:
+                mapping["isoform_aliases"] = isoform_aliases
 
             if "ref" in mapping and "alt" in mapping:
                 print(
@@ -976,11 +1261,213 @@ def get_opentargets_validation(gene_symbol):
 # ==========================================
 # 5️⃣ VARIANT-SPECIFIC CONTEXT LAYER
 # ==========================================
-def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, genomic_mapping: dict | None):
+_UNIPROT_NON_DISEASE_IN_PREFIXES = (
+    "dbsnp:",
+    "strain",
+    "allele",
+    "individuals",
+    "healthy",
+    "control",
+    "normal",
+    "general population",
+    "african",
+    "asian",
+    "european",
+    "caucasian",
+    "japanese",
+    "chinese",
+    "korean",
+)
+
+
+def _build_uniprot_disease_acronym_map(uniprot_data: dict | None) -> dict[str, str]:
+    """Map UniProt DISEASE comment acronyms (e.g. 'ALS1') to full disease names."""
+    mapping: dict[str, str] = {}
+    if not isinstance(uniprot_data, dict):
+        return mapping
+    for comment in uniprot_data.get("comments") or []:
+        if not isinstance(comment, dict):
+            continue
+        if str(comment.get("commentType") or "").upper() != "DISEASE":
+            continue
+        disease = comment.get("disease")
+        if not isinstance(disease, dict):
+            continue
+        acronym = str(disease.get("acronym") or "").strip()
+        disease_name = str(disease.get("diseaseId") or "").strip()
+        if acronym and disease_name:
+            mapping[acronym.upper()] = f"{disease_name} ({acronym})"
+    return mapping
+
+
+def extract_uniprot_variant_annotation(
+    uniprot_data: dict | None,
+    variant_code: str | None,
+) -> dict | None:
+    """Extract exact-variant curated UniProt Natural variant annotation (e.g. VAR_007132).
+
+    Preserves only variant-level classification (LP/P vs LB/B vs US), variant-level
+    disease associations, dbSNP cross-reference, and primary PubMed PMIDs attached
+    directly to the matching feature (never gene-level disease comment PMIDs).
+    """
+    if not isinstance(uniprot_data, dict) or not variant_code:
+        return None
+    parsed = normalize_variant(variant_code)
+    if not parsed:
+        return None
+    old_aa, pos_str, new_aa = parsed
+    pos_int = int(pos_str)
+
+    features = uniprot_data.get("features") or []
+    if not isinstance(features, list):
+        return None
+
+    matched_feat = None
+    for feat in features:
+        if not isinstance(feat, dict):
+            continue
+        ftype = str(feat.get("type") or "").strip().lower()
+        if ftype != "natural variant" and "variant" not in ftype:
+            continue
+        start, end = _extract_feature_bounds(feat)
+        if start != pos_int or end != pos_int:
+            continue
+        alt_seq = feat.get("alternativeSequence") or {}
+        if not isinstance(alt_seq, dict):
+            continue
+        orig = str(alt_seq.get("originalSequence") or "").strip().upper()
+        alts = [str(a).strip().upper() for a in (alt_seq.get("alternativeSequences") or []) if a]
+        if orig == old_aa.upper() and new_aa.upper() in alts:
+            matched_feat = feat
+            if ftype == "natural variant":
+                break
+
+    if matched_feat is None:
+        return None
+
+    feature_id = str(matched_feat.get("featureId") or "").strip() or None
+    description = str(matched_feat.get("description") or "").strip()
+
+    # Extract variant-level PubMed PMIDs strictly from this feature's evidences
+    pmids: list[str] = []
+    seen_pmids: set[str] = set()
+    for ev in matched_feat.get("evidences") or []:
+        if not isinstance(ev, dict):
+            continue
+        src = str(ev.get("source") or "").strip().lower()
+        if src != "pubmed":
+            continue
+        raw_id = str(ev.get("id") or "").strip()
+        m_pmid = re.fullmatch(r"(?:PMID:?\s*)?(\d{4,10})", raw_id, flags=re.IGNORECASE)
+        if m_pmid and m_pmid.group(1) not in seen_pmids:
+            seen_pmids.add(m_pmid.group(1))
+            pmids.append(m_pmid.group(1))
+
+    # Extract dbSNP rsID from featureCrossReferences or description
+    dbsnp_id = None
+    for xref in matched_feat.get("featureCrossReferences") or []:
+        if not isinstance(xref, dict):
+            continue
+        if str(xref.get("database") or "").strip().lower() == "dbsnp" and xref.get("id"):
+            dbsnp_id = str(xref["id"]).strip()
+            break
+    if not dbsnp_id and description:
+        m_rs = re.search(r"\bdbSNP:(rs\d+)\b", description, flags=re.IGNORECASE)
+        if m_rs:
+            dbsnp_id = m_rs.group(1)
+
+    # Parse disease associations strictly from this variant's description
+    acronym_map = _build_uniprot_disease_acronym_map(uniprot_data)
+    diseases: list[str] = []
+    seen_diseases: set[str] = set()
+    clauses = [c.strip() for c in description.split(";") if c.strip()]
+    for clause in clauses:
+        cl_lower = clause.lower()
+        if cl_lower.startswith("dbsnp:"):
+            continue
+        if cl_lower.startswith("in "):
+            rest = clause[3:].strip()
+            rest_lower = rest.lower()
+            if not rest or any(rest_lower.startswith(p) for p in _UNIPROT_NON_DISEASE_IN_PREFIXES):
+                continue
+            # Handle multiple acronyms/diseases separated by " and " or ", "
+            parts = [p.strip() for p in re.split(r"\s+and\s+|,\s+", rest) if p.strip()]
+            expanded_any = False
+            for part in parts:
+                if part.upper() in acronym_map:
+                    expanded = acronym_map[part.upper()]
+                    if expanded.lower() not in seen_diseases:
+                        seen_diseases.add(expanded.lower())
+                        diseases.append(expanded)
+                    expanded_any = True
+            if not expanded_any:
+                if rest.lower() not in seen_diseases:
+                    seen_diseases.add(rest.lower())
+                    diseases.append(rest)
+        elif clause.upper() in acronym_map:
+            expanded = acronym_map[clause.upper()]
+            if expanded.lower() not in seen_diseases:
+                seen_diseases.add(expanded.lower())
+                diseases.append(expanded)
+
+    # Derive curated classification (LP/P vs LB/B vs US)
+    desc_no_dbsnp = re.sub(r"\bin\s+dbSNP:rs\d+\b|\bdbSNP:rs\d+\b", "", description, flags=re.IGNORECASE).strip(" ;,.")
+    desc_lower = desc_no_dbsnp.lower()
+
+    has_benign_cue = any(
+        cue in desc_lower
+        for cue in ("likely benign", "benign", "polymorphism", "no effect", "not associated with")
+    )
+    has_uncertain_cue = any(
+        cue in desc_lower
+        for cue in ("uncertain", "unknown significance", "susceptibility", "risk factor")
+    )
+
+    if diseases and not has_benign_cue and not has_uncertain_cue:
+        classification = "LP/P"
+        clinical_significance = "Likely pathogenic/Pathogenic (UniProt curated)"
+    elif has_uncertain_cue:
+        classification = "US"
+        clinical_significance = "Uncertain significance (UniProt curated)"
+    elif has_benign_cue or (dbsnp_id and not diseases and not desc_lower):
+        classification = "LB/B"
+        clinical_significance = "Likely benign/Benign (UniProt curated)"
+    elif diseases:
+        classification = "US"
+        clinical_significance = "Uncertain significance (UniProt curated)"
+    else:
+        classification = "US"
+        clinical_significance = "Uncertain significance (UniProt curated)"
+
+    return {
+        "source": "UniProt_Curated_Variant",
+        "feature_id": feature_id,
+        "variant": f"{old_aa.upper()}{pos_int}{new_aa.upper()}",
+        "classification": classification,
+        "clinical_significance": clinical_significance,
+        "diseases": diseases,
+        "description": description,
+        "pmids": pmids,
+        "dbsnp_id": dbsnp_id,
+        "variant_match": True,
+        "scope": "exact_variant",
+    }
+
+
+def get_variant_specific_context(
+    gene: str,
+    variant_code: str,
+    uniprot_id: str,
+    genomic_mapping: dict | None,
+    *,
+    uniprot_data: dict | None = None,
+    variant_aliases: dict | None = None,
+):
     """
     Fetches context SPECIFIC to this variant (not just the gene).
     Tries multiple IDs: gene symbol, UniProt, HGVS protein, genomic coords.
-    Returns counts of how many times the variant was found in different DBs.
+    Returns counts of how many times the variant was found in different DBs,
+    plus ``uniprot_variant`` when an exact curated UniProt variant entry exists.
     """
     print(f"   >> [Variant-Specific] Searching for {gene} {variant_code} across databases...")
     
@@ -989,6 +1476,7 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
         "litvar_publications": 0,
         "ensembl_variant_phenotypes": 0,
         "uniprot_variant_annotations": 0,
+        "uniprot_variant": None,
         "sources_with_hits": [],
     }
     
@@ -1009,15 +1497,28 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
     
     results["variant_ids_tried"] = ids_to_try
     
-    # 1) LitVar2 - literature count (require gene + exact variant token match)
+    # 1) LitVar2 - literature count (require gene + exact variant token match, including aliases)
     try:
-        canonical_one = f"{old_aa}{pos}{new_aa}".upper()
-        canonical_three = f"{AA_MAP.get(old_aa, old_aa)}{pos}{AA_MAP.get(new_aa, new_aa)}".upper()
+        alias_1_list = [f"{old_aa}{pos}{new_aa}".upper()]
+        if isinstance(variant_aliases, dict):
+            for al in variant_aliases.get("all_aliases") or []:
+                al_up = str(al or "").strip().upper()
+                if al_up and al_up not in alias_1_list:
+                    alias_1_list.append(al_up)
+
+        token_alts: list[str] = []
+        for al1 in alias_1_list[:4]:
+            token_alts.append(re.escape(al1))
+            p_al = normalize_variant(al1)
+            if p_al:
+                w1, p_s, m1 = p_al
+                al3 = f"{AA_MAP.get(w1, w1)}{p_s}{AA_MAP.get(m1, m1)}".upper()
+                token_alts.append(re.escape(al3))
+
         gene_pat = re.compile(rf"(?<![A-Z0-9]){re.escape(gene.upper())}(?![A-Z0-9])")
-        var_pat = re.compile(
-            rf"(?<![A-Z0-9])(?:{re.escape(canonical_one)}|{re.escape(canonical_three)})(?![A-Z0-9])"
-        )
-        for query in [f"{gene} {canonical_one}"]:
+        var_pat = re.compile(rf"(?<![A-Z0-9])(?:{'|'.join(token_alts)})(?![A-Z0-9])")
+        for query_tok in alias_1_list[:3]:
+            query = f"{gene} {query_tok}"
             litvar_resp = requests.get(
                 LITVAR_URL,
                 params={"query": query},
@@ -1027,7 +1528,7 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
             if litvar_resp.status_code == 200:
                 litvar_data = litvar_resp.json()
                 if isinstance(litvar_data, list) and litvar_data:
-                    # Check if any result matches our exact gene + variant
+                    # Check if any result matches our exact gene + variant (or alias)
                     for item in litvar_data:
                         if not isinstance(item, dict):
                             continue
@@ -1050,16 +1551,21 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
                                 if "LitVar" not in results["sources_with_hits"]:
                                     results["sources_with_hits"].append("LitVar")
                             break
+            if results["litvar_publications"] > 0:
+                break
     except Exception as e:
         logger.warning("LitVar2 query failed for %s %s: %s", gene, variant_code, e)
     
     # 2) UniProt variant annotations
     try:
-        uniprot_feat_url = f"https://rest.uniprot.org/uniprotkb/{uniprot_id}.json"
-        uniprot_resp = requests.get(uniprot_feat_url, headers=HEADERS, timeout=10)
-        if uniprot_resp.status_code == 200:
-            uniprot_data = uniprot_resp.json()
-            features = uniprot_data.get("features", [])
+        resolved_uniprot = uniprot_data
+        if resolved_uniprot is None and uniprot_id:
+            uniprot_feat_url = f"https://rest.uniprot.org/uniprotkb/{uniprot_id}.json"
+            uniprot_resp = requests.get(uniprot_feat_url, headers=HEADERS, timeout=10)
+            if uniprot_resp.status_code == 200:
+                resolved_uniprot = uniprot_resp.json()
+        if isinstance(resolved_uniprot, dict):
+            features = resolved_uniprot.get("features", [])
             variant_count = 0
             for feat in features:
                 if not isinstance(feat, dict):
@@ -1079,6 +1585,9 @@ def get_variant_specific_context(gene: str, variant_code: str, uniprot_id: str, 
                     if orig == old_aa and any(a == new_aa for a in alts):
                         variant_count += 1
             results["uniprot_variant_annotations"] = variant_count
+            uniprot_var_record = extract_uniprot_variant_annotation(resolved_uniprot, variant_code)
+            if uniprot_var_record:
+                results["uniprot_variant"] = uniprot_var_record
             if variant_count > 0 and "UniProt" not in results["sources_with_hits"]:
                 results["sources_with_hits"].append("UniProt")
     except Exception:
@@ -1150,7 +1659,7 @@ def fetch_all_context(protein_name, variant_input=None):
     uid, seq, gene, refseq_ids = get_protein_metadata(protein_name)
     if not uid: return None
 
-    # 2. Variant-layer (AlphaMissense + ClinVar via MyVariant)
+    # 2. Variant-layer (AlphaMissense + ClinVar via MyVariant + UniProt curated variant)
     am_data = None
     clinvar_data = None
     genomic_mapping = None
@@ -1158,13 +1667,20 @@ def fetch_all_context(protein_name, variant_input=None):
     lovd_data = None
     clingenreg_data = None
     dbsnp_data = None
+    uniprot_data = None
+    uniprot_variant = None
+    variant_aliases = None
     
     if variant_input:
+        uniprot_data = _fetch_uniprot_entry(uid)
+
         # Parse and get genomic mapping once
         parsed = normalize_variant(variant_input)
         if parsed:
             old_aa, pos, new_aa = parsed
-            genomic_mapping = get_genomic_coordinates(gene, old_aa, pos, new_aa, uniprot_id=uid)
+            genomic_mapping = get_genomic_coordinates(
+                gene, old_aa, pos, new_aa, uniprot_id=uid, uniprot_data=uniprot_data
+            )
         
         am_data = get_alphamissense_sniper(gene, variant_input, genomic_mapping=genomic_mapping, uniprot_id=uid)
         
@@ -1188,9 +1704,29 @@ def fetch_all_context(protein_name, variant_input=None):
             refseq_ids=refseq_ids,
         )
         dbsnp_data = get_dbsnp_rsid(genomic_mapping)
+
+        # Mature-chain & isoform protein alias expansion
+        variant_aliases = build_variant_protein_aliases(
+            variant_input,
+            uniprot_data=uniprot_data,
+            genomic_mapping=genomic_mapping,
+            clingenreg_data=clingenreg_data,
+        )
         
-        # NEW: Variant-specific context
-        variant_specific = get_variant_specific_context(gene, variant_input, uid, genomic_mapping)
+        # NEW: Variant-specific context (including exact UniProt VAR_* extraction)
+        variant_specific = get_variant_specific_context(
+            gene,
+            variant_input,
+            uid,
+            genomic_mapping,
+            uniprot_data=uniprot_data,
+            variant_aliases=variant_aliases,
+        )
+        uniprot_variant = (
+            variant_specific.get("uniprot_variant")
+            if isinstance(variant_specific, dict)
+            else None
+        )
         
         #  FILTER LOGIC
         if am_data and am_data['score'] < 0.2:
@@ -1208,8 +1744,10 @@ def fetch_all_context(protein_name, variant_input=None):
         "gene": gene,
         "uniprot_id": uid,
         "variant": variant_input,
+        "variant_aliases": variant_aliases if variant_input else None,
         "alphamissense_sniper": am_data,
         "clinvar": clinvar_data,
+        "uniprot_variant": uniprot_variant if variant_input else None,
         "lovd": lovd_data if variant_input else None,
         "clingenreg": clingenreg_data if variant_input else None,
         "dbsnp": dbsnp_data if variant_input else None,
@@ -1227,6 +1765,9 @@ def fetch_all_context(protein_name, variant_input=None):
             "variant_in_clinvar": bool(
                 clinvar_data and clinvar_data.get("variant_match") is True
             ),
+            "variant_in_uniprot_curated": bool(
+                uniprot_variant and uniprot_variant.get("variant_match") is True
+            ),
             "gene_has_clinvar_pathogenic": bool(
                 clinvar_data and clinvar_data.get("scope") == "gene_level"
             ),
@@ -1236,6 +1777,7 @@ def fetch_all_context(protein_name, variant_input=None):
             "variant_in_dbsnp": dbsnp_data is not None,
             "total_clinical_databases": sum([
                 1 if (clinvar_data and clinvar_data.get("variant_match") is True) else 0,
+                1 if (uniprot_variant and uniprot_variant.get("variant_match") is True) else 0,
                 1 if lovd_data else 0, 
                 1 if clingenreg_data else 0,
                 1 if dbsnp_data else 0

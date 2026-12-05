@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { analyzeVariant } from '../api/client';
+import { getCachedAnalysis, saveCachedAnalysis, type CachedAnalysis } from '../lib/cache';
 import { loadRecent, saveRecent, type RecentAnalysis } from '../lib/recent';
 import { buildReport } from '../lib/report';
 import type { VariantQuery } from '../lib/variantQuery';
@@ -12,7 +13,12 @@ interface AnalysisContextValue {
   data: AnalyzeResponse | null;
   activeQuery: VariantQuery | null;
   recent: RecentAnalysis[];
-  runQuery: (query: VariantQuery) => Promise<void>;
+  pendingCachePrompt: CachedAnalysis | null;
+  cachedSavedAt: number | null;
+  runQuery: (query: VariantQuery, options?: { force?: boolean }) => Promise<void>;
+  acceptCachedPrompt: () => void;
+  rerunCachedPrompt: () => Promise<void>;
+  dismissCachePrompt: () => void;
   resetToHome: () => void;
 }
 
@@ -25,6 +31,8 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
   const [data, setData] = useState<AnalyzeResponse | null>(null);
   const [activeQuery, setActiveQuery] = useState<VariantQuery | null>(null);
   const [recent, setRecent] = useState<RecentAnalysis[]>(() => loadRecent());
+  const [pendingCachePrompt, setPendingCachePrompt] = useState<CachedAnalysis | null>(null);
+  const [cachedSavedAt, setCachedSavedAt] = useState<number | null>(null);
   const requestIdRef = useRef(0);
 
   useEffect(() => {
@@ -34,8 +42,18 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
     return () => window.clearInterval(id);
   }, [loading]);
 
-  const runQuery = useCallback(async (query: VariantQuery) => {
+  const runQuery = useCallback(async (query: VariantQuery, options?: { force?: boolean }) => {
+    if (!options?.force) {
+      const cached = getCachedAnalysis(query);
+      if (cached) {
+        setPendingCachePrompt(cached);
+        return;
+      }
+    }
+
     const reqId = ++requestIdRef.current;
+    setPendingCachePrompt(null);
+    setCachedSavedAt(null);
     setActiveQuery(query);
     setLoading(true);
     setError(null);
@@ -45,6 +63,7 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
       const result = await analyzeVariant(query);
       if (requestIdRef.current !== reqId) return;
       setData(result);
+      saveCachedAnalysis(query, result);
       const summary = buildReport(result);
       saveRecent({
         gene: result.gene,
@@ -64,17 +83,55 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const acceptCachedPrompt = useCallback(() => {
+    if (!pendingCachePrompt) return;
+    requestIdRef.current += 1;
+    setLoading(false);
+    setError(null);
+    setActiveQuery(pendingCachePrompt.query);
+    setData(pendingCachePrompt.data);
+    setCachedSavedAt(pendingCachePrompt.savedAt);
+    setPendingCachePrompt(null);
+  }, [pendingCachePrompt]);
+
+  const rerunCachedPrompt = useCallback(async () => {
+    if (!pendingCachePrompt) return;
+    const target = pendingCachePrompt.query;
+    setPendingCachePrompt(null);
+    await runQuery(target, { force: true });
+  }, [pendingCachePrompt, runQuery]);
+
+  const dismissCachePrompt = useCallback(() => {
+    setPendingCachePrompt(null);
+  }, []);
+
   const resetToHome = useCallback(() => {
     requestIdRef.current += 1;
     setLoading(false);
     setData(null);
     setError(null);
     setActiveQuery(null);
+    setPendingCachePrompt(null);
+    setCachedSavedAt(null);
   }, []);
 
   return (
     <AnalysisContext.Provider
-      value={{ loading, elapsed, error, data, activeQuery, recent, runQuery, resetToHome }}
+      value={{
+        loading,
+        elapsed,
+        error,
+        data,
+        activeQuery,
+        recent,
+        pendingCachePrompt,
+        cachedSavedAt,
+        runQuery,
+        acceptCachedPrompt,
+        rerunCachedPrompt,
+        dismissCachePrompt,
+        resetToHome,
+      }}
     >
       {children}
     </AnalysisContext.Provider>

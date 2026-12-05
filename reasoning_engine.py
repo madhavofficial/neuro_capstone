@@ -330,6 +330,27 @@ def construct_reasoning_prompt(
     am_score = am.get("score", "Unavailable")
     am_class = am.get("verdict") or am.get("class") or "Unavailable"
 
+    uniprot_var = _safe_dict(context_dict.get("uniprot_variant"))
+    is_exact_uniprot = bool(
+        uniprot_var.get("variant_match") is True
+        and str(uniprot_var.get("scope", "exact_variant")).lower() == "exact_variant"
+        and uniprot_var.get("classification")
+    )
+    if is_exact_uniprot:
+        u_fid = uniprot_var.get("feature_id") or "UniProt"
+        u_cls = uniprot_var.get("classification")
+        u_sig = uniprot_var.get("clinical_significance") or u_cls
+        u_diseases = uniprot_var.get("diseases") or []
+        u_diseases_str = ", ".join(str(d) for d in u_diseases if d) or "None specified"
+        u_pmids = [str(p) for p in (uniprot_var.get("pmids") or []) if p]
+        u_pmids_str = ", ".join(u_pmids) if u_pmids else "None linked"
+        uniprot_line = (
+            f"\n- UniProt Curated Exact-Variant Record ({u_fid}): {u_cls} ({u_sig}); "
+            f"Associated Disease(s): {u_diseases_str}; Linked Primary PMIDs: {u_pmids_str}"
+        )
+    else:
+        uniprot_line = ""
+
     evidence_blocks = []
     for i, item in enumerate(evidence[:5], 1):
         pmid = item.get("pmid", "Unknown")
@@ -373,7 +394,7 @@ Analyze the following multi-modal evidence for the missense variant {gene} {vari
 === 2. CLINICAL BENCHMARK CONTEXT (Phase 7) ===
 - ClinVar Clinical Significance: {clin_sig}
 - Associated Phenotypes / Diseases: {conditions_str}
-- AlphaMissense Pathogenicity: Score {am_score} ({am_class}){status_note}
+- AlphaMissense Pathogenicity: Score {am_score} ({am_class}){uniprot_line}{status_note}
 
 === 3. RERANKED PEER-REVIEWED LITERATURE (Phase 6 Dual-RAG) ===
 {evidence_str}
@@ -535,6 +556,7 @@ def _fallback_reasoning(
 
     context_dict = _safe_dict(context_data)
     clinvar = _safe_dict(context_dict.get("clinvar"))
+    uniprot_var = _safe_dict(context_dict.get("uniprot_variant"))
     am = _safe_dict(context_dict.get("alphamissense_sniper") or context_dict.get("alphamissense"))
 
     # Exact ClinVar matching check
@@ -543,8 +565,24 @@ def _fallback_reasoning(
         or str(clinvar.get("scope", "")).lower() == "exact_variant"
     )
     raw_clin_sig = clinvar.get("clinical_significance") if is_exact_clinvar else None
+
+    # Exact UniProt curated variant check (never conflate gene-level descriptions)
+    is_exact_uniprot = bool(
+        uniprot_var.get("variant_match") is True
+        and str(uniprot_var.get("scope", "exact_variant")).lower() == "exact_variant"
+    )
+    uniprot_cls = str(uniprot_var.get("classification") or "").strip().upper() if is_exact_uniprot else ""
+    uniprot_sig = uniprot_var.get("clinical_significance") if is_exact_uniprot else None
+    uniprot_fid = str(uniprot_var.get("feature_id") or "UniProt").strip()
+    uniprot_diseases = (
+        [str(d).strip() for d in (uniprot_var.get("diseases") or []) if str(d).strip()]
+        if is_exact_uniprot
+        else []
+    )
     
     conditions = clinvar.get("conditions", []) if (is_exact_clinvar and isinstance(clinvar.get("conditions"), list)) else []
+    if not conditions and uniprot_diseases:
+        conditions = uniprot_diseases
     conditions_str = ", ".join(str(c) for c in conditions if c) or "No disease associations cataloged"
 
     am_score = am.get("score")
@@ -565,6 +603,12 @@ def _fallback_reasoning(
         else:
             verdict_badge = f"CLINVAR_{str(raw_clin_sig).upper().replace(' ', '_')}"
             conf_assessment = "Moderate (ClinVar Classification)"
+    elif uniprot_cls == "LP/P":
+        verdict_badge = "UNIPROT_PATHOGENIC"
+        conf_assessment = f"High (UniProt Curated Exact Match: {uniprot_fid})"
+    elif uniprot_cls == "LB/B":
+        verdict_badge = "UNIPROT_BENIGN"
+        conf_assessment = f"High (UniProt Curated Exact Match: {uniprot_fid})"
     elif am_class and str(am_class).lower() == "pathogenic":
         verdict_badge = "ALPHAMISSENSE_PATHOGENIC"
         conf_assessment = "Moderate (AlphaMissense Prediction)"
@@ -596,13 +640,17 @@ def _fallback_reasoning(
         narrative_paragraphs.append(
             f"Clinical evidence for {gene} {variant} from NCBI ClinVar classifies the variant as {raw_clin_sig} ({conditions_str})."
         )
+    elif uniprot_cls in {"LP/P", "LB/B"}:
+        narrative_paragraphs.append(
+            f"Curated UniProt exact-variant annotation ({uniprot_fid}) for {gene} {variant} classifies the variant as {uniprot_cls} ({uniprot_sig}; {conditions_str})."
+        )
     elif am_score is not None:
         narrative_paragraphs.append(
             f"Clinical database records are absent in ClinVar for {gene} {variant}. AlphaMissense computational analysis yields a pathogenicity score of {am_score} ({am_class})."
         )
     else:
         narrative_paragraphs.append(
-            f"Clinical database annotations and computational pathogenicity scores are currently unavailable for {gene} {variant} in ClinVar, LOVD, and AlphaMissense."
+            f"Clinical database annotations and computational pathogenicity scores are currently unavailable for {gene} {variant} in ClinVar, UniProt, LOVD, and AlphaMissense."
         )
 
     if has_physics:
@@ -630,6 +678,8 @@ def _fallback_reasoning(
     # Executive bottom line
     if raw_clin_sig:
         bottom_line = f"{gene} {variant} is classified as {raw_clin_sig} in ClinVar ({conditions_str})."
+    elif uniprot_cls in {"LP/P", "LB/B"}:
+        bottom_line = f"{gene} {variant} is classified as {uniprot_cls} in UniProt ({uniprot_fid}; {conditions_str})."
     elif has_physics:
         bottom_line = f"{gene} {variant} exhibits a {dv} Å³ volume shift; clinical classifications remain uncharacterized."
     else:

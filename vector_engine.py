@@ -342,13 +342,41 @@ def rerank(query, candidates, cross_encoder, keyword_boost_hints=None):
     if not candidates:
         return []
 
-    boost_aliases = keyword_boost_hints or []
+    boost_aliases = [str(a).strip() for a in (keyword_boost_hints or []) if str(a or "").strip()]
+    alias_patterns = []
+    for alias in boost_aliases:
+        # Match 3-letter variants with optional arrow/hyphen/to separators (e.g. Val7-->Glu, Val7->Glu, Val7 to Glu)
+        m3 = re.fullmatch(r"(?:p\.)?([A-Za-z]{3})(\d+)([A-Za-z]{3})", alias)
+        if m3:
+            w3, pos_s, mut3 = m3.groups()
+            alias_patterns.append(
+                re.compile(
+                    rf"(?<![A-Za-z0-9])(?:p\.)?{re.escape(w3)}[- ]?{re.escape(pos_s)}(?:-->|->|→|-|\s+to\s+)?{re.escape(mut3)}(?![A-Za-z0-9])",
+                    flags=re.IGNORECASE,
+                )
+            )
+        else:
+            alias_patterns.append(
+                re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", flags=re.IGNORECASE)
+            )
 
-    pairs = [(query, item["chunk"]) for item in candidates]
+    pairs = [
+        (
+            query,
+            f"{item['title']}. {item['chunk']}" if item.get("title") else item["chunk"],
+        )
+        for item in candidates
+    ]
     scores = [float(s) for s in cross_encoder.predict(pairs)]
 
     matches = [
-        bool(boost_aliases and any(alias in item.get("chunk", "") for alias in boost_aliases))
+        bool(
+            alias_patterns
+            and any(
+                pat.search(f"{item.get('title', '')} {item.get('chunk', '')}")
+                for pat in alias_patterns
+            )
+        )
         for item in candidates
     ]
 

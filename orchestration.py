@@ -58,9 +58,19 @@ def phase_1_fetch_literature(
     logger.info(f">> Phase 1: Fetching literature for {gene} {variant}...")
     
     try:
-        from pipeline import extract_dbsnp_citation_pmids, fetch_literature_json
-        dbsnp_pmids = extract_dbsnp_citation_pmids(clinical_context)
-        corpus_path = fetch_literature_json(gene, variant, extra_pmids=dbsnp_pmids)
+        from pipeline import (
+            extract_context_citation_pmids,
+            extract_variant_aliases,
+            fetch_literature_json,
+        )
+        citation_pmids = extract_context_citation_pmids(clinical_context)
+        variant_aliases = extract_variant_aliases(clinical_context, variant)
+        corpus_path = fetch_literature_json(
+            gene,
+            variant,
+            extra_pmids=citation_pmids,
+            variant_aliases=variant_aliases,
+        )
         logger.info(f"[OK] Phase 1 complete: {corpus_path}")
         return corpus_path
     except Exception as e:

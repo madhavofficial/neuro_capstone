@@ -165,8 +165,9 @@ def build_confidence_matrix(
     rag_val = rag_status if rag_status in known_rag else CM_RAG_NULL
 
     # ── clinical_context ─────────────────────────────────────────────────────
-    # HIGH   → ClinVar OR AlphaMissense data present AND has pathogenicity info
-    # PARTIAL → one source present but incomplete
+    # HIGH   → Exact-variant ClinVar, exact-variant curated UniProt (LP/P or LB/B),
+    #          OR AlphaMissense data present
+    # PARTIAL → one source present but incomplete (or gene-level coverage only)
     # UNAVAILABLE → no clinical data
     clinical_val = CM_CLINICAL_UNAVAIL
     rich_sources = 0
@@ -178,6 +179,13 @@ def build_confidence_matrix(
             isinstance(clinvar, dict) and clinvar.get("variant_match") is True
         )
         has_clinvar     = has_exact_clinvar
+        uniprot_var     = clinical_context.get("uniprot_variant") or {}
+        has_exact_uniprot = bool(
+            isinstance(uniprot_var, dict)
+            and uniprot_var.get("variant_match") is True
+            and str(uniprot_var.get("scope", "exact_variant")).lower() == "exact_variant"
+            and str(uniprot_var.get("classification") or "").strip().upper() in {"LP/P", "LB/B"}
+        )
         has_alphamiss   = bool(
             clinical_context.get("alphamissense")
             or clinical_context.get("alphamissense_sniper")
@@ -188,8 +196,8 @@ def build_confidence_matrix(
             or clinical_context.get("clingenreg")
         )
 
-        rich_sources = sum([has_clinvar, has_alphamiss])
-        any_source   = sum([has_clinvar, has_alphamiss, has_dbsnp, has_clingen])
+        rich_sources = sum([has_clinvar, has_exact_uniprot, has_alphamiss])
+        any_source   = sum([has_clinvar, has_exact_uniprot, has_alphamiss, has_dbsnp, has_clingen])
 
         has_gene_level = bool(
             isinstance(clinvar, dict) and clinvar.get("scope") == "gene_level"

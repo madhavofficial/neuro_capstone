@@ -105,9 +105,103 @@ def _clean_literature_text(text: str | None) -> str:
     return cleaned.strip()
 
 
-def _literature_query(gene: str, variant: str) -> str:
-    """Neutral variant-level literature query without directional pathogenicity bias."""
-    return f'"{gene}" AND "{variant}"'
+def _literature_query(
+    gene: str,
+    variant: str,
+    aliases: Optional[Iterable[str]] = None,
+) -> str:
+    """Neutral variant-level literature query without directional pathogenicity bias.
+
+    Expands to an OR clause across mature-chain / isoform aliases when provided
+    (e.g. ``"SOD1" AND ("V8E" OR "V7E")``).
+    """
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in [variant, *(list(aliases or ()))]:
+        tok = str(raw or "").strip()
+        if not tok:
+            continue
+        key = tok.upper()
+        if key not in seen:
+            seen.add(key)
+            terms.append(tok)
+        if len(terms) >= 6:
+            break
+    if len(terms) <= 1:
+        return f'"{gene}" AND "{variant}"'
+    variant_clause = " OR ".join(f'"{t}"' for t in terms)
+    return f'"{gene}" AND ({variant_clause})'
+
+
+def extract_variant_aliases(
+    context_data: Optional[dict],
+    variant: Optional[str] = None,
+) -> list[str]:
+    """Extract canonical + mature-chain + isoform 1-letter protein aliases from context."""
+    aliases: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: object) -> None:
+        tok = str(val or "").strip()
+        if tok and tok.upper() not in seen:
+            seen.add(tok.upper())
+            aliases.append(tok)
+
+    if variant:
+        _add(variant)
+    if not isinstance(context_data, dict):
+        return aliases
+
+    va = context_data.get("variant_aliases")
+    if isinstance(va, dict):
+        for key in ("mature_chain_aliases", "isoform_aliases", "all_aliases"):
+            vals = va.get(key)
+            if isinstance(vals, list):
+                for item in vals:
+                    _add(item)
+    elif isinstance(va, list):
+        for item in va:
+            _add(item)
+    return aliases
+
+
+def extract_uniprot_citation_pmids(context_data: Optional[dict]) -> list[str]:
+    """Extract normalized bare-digit PMIDs from clinical_context.uniprot_variant."""
+    if not isinstance(context_data, dict):
+        return []
+    uvar = context_data.get("uniprot_variant")
+    if not isinstance(uvar, dict):
+        vsc = context_data.get("variant_specific_context")
+        if isinstance(vsc, dict):
+            uvar = vsc.get("uniprot_variant")
+    if not isinstance(uvar, dict) or uvar.get("variant_match") is not True:
+        return []
+    raw_pmids = uvar.get("pmids")
+    if not isinstance(raw_pmids, list):
+        return []
+
+    pmids: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_pmids:
+        match = re.fullmatch(r"(?:PMID:?\s*)?(\d{4,10})", str(raw or "").strip(), flags=re.IGNORECASE)
+        if not match:
+            continue
+        pmid = match.group(1)
+        if pmid not in seen:
+            seen.add(pmid)
+            pmids.append(pmid)
+    return pmids
+
+
+def extract_context_citation_pmids(context_data: Optional[dict]) -> list[str]:
+    """Combine deduplicated exact-variant PMIDs from UniProt VAR_* and dbSNP."""
+    pmids: list[str] = []
+    seen: set[str] = set()
+    for pmid in (*extract_uniprot_citation_pmids(context_data), *extract_dbsnp_citation_pmids(context_data)):
+        if pmid not in seen:
+            seen.add(pmid)
+            pmids.append(pmid)
+    return pmids
 
 
 def extract_dbsnp_citation_pmids(context_data: Optional[dict]) -> list[str]:
@@ -219,6 +313,7 @@ def fetch_literature_json(
     literature_dir: str = DEFAULT_LITERATURE_DIR,
     max_papers: int = 100,
     extra_pmids: Optional[Iterable[str]] = None,
+    variant_aliases: Optional[Iterable[str]] = None,
 ) -> str:
     import requests
 
@@ -227,7 +322,7 @@ def fetch_literature_json(
 
     from assemble_payload import canonical_target_id
 
-    query = _literature_query(gene, variant)
+    query = _literature_query(gene, variant, aliases=variant_aliases)
     url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
     target_id = canonical_target_id(gene, variant)
     output_path = os.path.join(literature_dir, f"{target_id}_corpus.json")
@@ -584,12 +679,25 @@ def run_pipeline(
         if not variant:
             raise ValueError("--variant is required to run literature stages")
 
-        dbsnp_pmids = extract_dbsnp_citation_pmids(context_data)
+        citation_pmids = extract_context_citation_pmids(context_data)
+        variant_aliases = extract_variant_aliases(context_data, variant)
         if run_fetch_literature and run_process_literature:
-            fetch_literature_json(gene, variant, literature_dir=literature_dir, extra_pmids=dbsnp_pmids)
+            fetch_literature_json(
+                gene,
+                variant,
+                literature_dir=literature_dir,
+                extra_pmids=citation_pmids,
+                variant_aliases=variant_aliases,
+            )
             process_literature_json(gene, variant, literature_dir=literature_dir)
         elif run_fetch_literature:
-            fetch_literature_json(gene, variant, literature_dir=literature_dir, extra_pmids=dbsnp_pmids)
+            fetch_literature_json(
+                gene,
+                variant,
+                literature_dir=literature_dir,
+                extra_pmids=citation_pmids,
+                variant_aliases=variant_aliases,
+            )
         elif run_process_literature:
             process_literature_json(gene, variant, literature_dir=literature_dir)
 
