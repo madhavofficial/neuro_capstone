@@ -486,6 +486,9 @@ def deduplicate_by_pmid(
     missing. Records lacking both PMID and title are not collapsed together
     under a shared ``None`` key.
     """
+    if max_per_pmid <= 0:
+        return []
+
     counts: Dict[str, int] = {}
     out: List[Dict[str, Any]] = []
     for r in results:

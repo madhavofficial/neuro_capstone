@@ -82,6 +82,8 @@ def test_deduplication():
     ]
     deduped_missing = deduplicate_by_pmid(missing_pmid_results, max_per_pmid=1)
     assert [r["chunk"] for r in deduped_missing] == ["textA", "textB", "textU1", "textU2"]
+    assert deduplicate_by_pmid(missing_pmid_results, max_per_pmid=0) == []
+    assert deduplicate_by_pmid(missing_pmid_results, max_per_pmid=-1) == []
     
     print("[OK] test_deduplication passed")
 
