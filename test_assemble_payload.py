@@ -54,7 +54,8 @@ def test_deduplication():
         {"chunk": "text5", "pmid": "333", "title": "t3", "rerank_score": 0.7},
     ]
     
-    # Test: Max 2 per PMID
+    # The caller can still request a custom limit when assembling an offline
+    # analysis, even though production payloads use one passage per paper.
     deduped = deduplicate_by_pmid(results, max_per_pmid=2)
     assert len(deduped) == 4, "Should have 4 items (2 from PMID 111, 1 each from 222, 333)"
     
@@ -67,7 +68,7 @@ def test_deduplication():
     assert pmid_222_count == 1, "PMID 222 should have 1"
     assert pmid_333_count == 1, "PMID 333 should have 1"
     
-    # Test: Max 1 per PMID
+    # Production default: one distinct passage per PMID.
     deduped = deduplicate_by_pmid(results, max_per_pmid=1)
     assert len(deduped) == 3, "Should have 3 items (1 from each PMID)"
     
@@ -139,7 +140,8 @@ def test_full_assembly():
     assert payload["query"] == query
     
     # Check evidence
-    assert len(payload["evidence"]) == 3, "Should have 3 items (111x2, 222, 333 below threshold=0.65 fallback)"
+    assert len(payload["evidence"]) == 2, "Should retain one above-threshold passage per PMID"
+    assert [e["pmid"] for e in payload["evidence"]] == ["111", "222"]
     
     # Check sorting (highest score first)
     scores = [e["score"] for e in payload["evidence"]]

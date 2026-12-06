@@ -41,10 +41,11 @@ produces an explicit result.
      * FAISS IndexFlatIP retrieves 100 nearest candidates.
      * ms-marco-TinyBERT-L-2-v2 cross-encodes and reranks them.
      * Optional exact-variant-alias boost: +2.0.
-     * Top 5 chunks are retained.
+     * Up to 5 chunks are retained, selecting the highest-ranked passage from
+       each distinct paper and excluding duplicate text.
    - assemble_payload:
      * confidence threshold >= 0.7
-     * maximum 2 chunks per PMID
+     * maximum 1 chunk per PMID
      * deterministic rerank sorting
      * confidence_matrix and global status
      * writes data/context_payload.json

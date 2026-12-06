@@ -497,6 +497,37 @@ class TestRetrievalAndRankingFairness(unittest.TestCase):
         self.assertGreater(ranked[0]["rerank_score"], ranked[1]["rerank_score"])
         self.assertGreater(ranked[1]["rerank_score"], ranked[2]["rerank_score"])
 
+    def test_rerank_returns_one_best_passage_per_paper(self):
+        import vector_engine
+
+        candidates = [
+            {"chunk_id": "paper_one_first", "pmid": "111", "title": "Paper one", "chunk": "First overlapping abstract passage."},
+            {"chunk_id": "paper_one_second", "pmid": "111", "title": "Paper one", "chunk": "Second overlapping abstract passage."},
+            {"chunk_id": "paper_two", "pmid": "222", "title": "Paper two", "chunk": "An independent finding."},
+        ]
+        fake_ce = mock.MagicMock()
+        fake_ce.predict.return_value = [0.95, 0.90, 0.85]
+
+        ranked = vector_engine.rerank("SNCA A53T", candidates, fake_ce)
+
+        self.assertEqual([r["chunk_id"] for r in ranked], ["paper_one_first", "paper_two"])
+        self.assertEqual([r["pmid"] for r in ranked], ["111", "222"])
+
+    def test_rerank_removes_identical_text_across_incomplete_metadata(self):
+        import vector_engine
+
+        candidates = [
+            {"chunk_id": "first", "chunk": "The exact same abstract passage."},
+            {"chunk_id": "duplicate", "chunk": "  the EXACT same abstract passage.  "},
+            {"chunk_id": "distinct", "chunk": "A different independent abstract passage."},
+        ]
+        fake_ce = mock.MagicMock()
+        fake_ce.predict.return_value = [0.95, 0.90, 0.85]
+
+        ranked = vector_engine.rerank("SNCA A53T", candidates, fake_ce)
+
+        self.assertEqual([r["chunk_id"] for r in ranked], ["first", "distinct"])
+
 
 if __name__ == "__main__":
     unittest.main()

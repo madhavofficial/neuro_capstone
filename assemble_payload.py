@@ -64,7 +64,7 @@ def canonical_target_id(gene: str, variant: str) -> str:
 PROJECT_ROOT           = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR               = os.path.join(PROJECT_ROOT, "data")
 CONFIDENCE_THRESHOLD   = 0.7
-MAX_CHUNKS_PER_PMID    = 2
+MAX_CHUNKS_PER_PMID    = 1
 OUTPUT_PATH            = os.path.join(DATA_DIR, "context_payload.json")
 
 # ── Confidence-matrix value constants ─────────────────────────────────────────
@@ -480,7 +480,7 @@ def deduplicate_by_pmid(
     results:     List[Dict[str, Any]],
     max_per_pmid: int = MAX_CHUNKS_PER_PMID,
 ) -> List[Dict[str, Any]]:
-    """Limit chunks per PMID to ensure evidence diversity."""
+    """Keep only the best available chunk per PMID for source-diverse evidence."""
     counts: Dict[str, int] = {}
     out: List[Dict[str, Any]] = []
     for r in results:

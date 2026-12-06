@@ -128,7 +128,7 @@ def _put_cached_target(target_id: str, index, metadata, corpus_digest: str) -> N
     _CURRENT_TARGET = target_id
 
 TOP_K_RETRIEVAL = 100   # bi-encoder candidate pool (wider recall net)
-TOP_K_FINAL     = 5     # cross-encoder survivors kept in payload
+TOP_K_FINAL     = 5     # maximum number of distinct papers kept in payload
 
 def _get_faiss_dir():
     path = os.path.join(DATA_DIR, "faiss")
@@ -321,6 +321,58 @@ def retrieve_candidates(query, bi_encoder, index, metadata):
 KEYWORD_BOOST_SCORE = 2.0  # Score boost applied when a chunk contains an exact variant alias
 
 
+def _normalized_text(value):
+    """Return a stable fingerprint for comparing passage text."""
+    return " ".join(str(value or "").casefold().split())
+
+
+def _source_key(item):
+    """Identify a paper, preferring PMID and safely handling incomplete metadata."""
+    pmid = str(item.get("pmid") or "").strip()
+    if pmid:
+        return f"pmid:{pmid}"
+
+    title = _normalized_text(item.get("title"))
+    if title:
+        return f"title:{title}"
+
+    # With no source metadata, do not collapse unrelated passages merely because
+    # their metadata is incomplete. Exact passage duplicates are handled below.
+    return None
+
+
+def select_distinct_evidence(ranked_results, limit=TOP_K_FINAL):
+    """Keep the highest-ranked passage from each paper and remove text duplicates.
+
+    Abstracts are chunked with overlap, so independently scoring chunks from the
+    same paper tend to occupy every top slot.  This selection happens *after*
+    cross-encoder ranking: therefore it preserves the best available passage for
+    each publication while returning at most ``limit`` distinct literature sources.
+    """
+    selected = []
+    seen_sources = set()
+    seen_texts = set()
+
+    for item in ranked_results:
+        text_key = _normalized_text(item.get("chunk"))
+        if text_key and text_key in seen_texts:
+            continue
+
+        source_key = _source_key(item)
+        if source_key and source_key in seen_sources:
+            continue
+
+        selected.append(item)
+        if text_key:
+            seen_texts.add(text_key)
+        if source_key:
+            seen_sources.add(source_key)
+        if len(selected) >= limit:
+            break
+
+    return selected
+
+
 def rerank(query, candidates, cross_encoder, keyword_boost_hints=None):
     """
     Reranks candidates using the cross-encoder.
@@ -337,7 +389,8 @@ def rerank(query, candidates, cross_encoder, keyword_boost_hints=None):
         keyword_boost_hints: Optional list of variant alias strings (e.g. ['A53T', 'Ala53Thr'])
 
     Returns:
-        Top-K reranked results sorted by final score (descending)
+        Up to Top-K reranked results sorted by final score (descending), with
+        no more than one passage from each paper.
     """
     if not candidates:
         return []
@@ -408,7 +461,7 @@ def rerank(query, candidates, cross_encoder, keyword_boost_hints=None):
         reverse=True
     )
 
-    return sorted_results[:TOP_K_FINAL]
+    return select_distinct_evidence(sorted_results)
 
 def retrieve_evidence(gene, variant, query, keyword_boost_hints=None):
     """
