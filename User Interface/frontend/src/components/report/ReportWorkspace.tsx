@@ -119,14 +119,17 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
                 title="Retrieved literature"
                 meta={
                   papers.length > 0
-                    ? `${papers.length} reranked passages`
+                    ? `${papers.length} ${papers.length === 1 ? 'publication' : 'publications'}`
                     : report.litvarCount !== null
                       ? `${report.litvarCount.toLocaleString('en-US')} LitVar mentions`
                       : undefined
                 }
                 action={
                   papers.length > 0
-                    ? { label: `All ${papers.length} passages`, onClick: () => setInspector('literature') }
+                    ? {
+                        label: `All ${papers.length} ${papers.length === 1 ? 'publication' : 'publications'}`,
+                        onClick: () => setInspector('literature'),
+                      }
                     : undefined
                 }
               />
@@ -163,7 +166,7 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
                 </ol>
               ) : (
                 <Empty>
-                  No ranked literature passages were retrieved for {report.gene} {report.variant}.
+                  No matching publications were retrieved for {report.gene} {report.variant}.
                 </Empty>
               )}
             </section>

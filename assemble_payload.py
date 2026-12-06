@@ -480,15 +480,30 @@ def deduplicate_by_pmid(
     results:     List[Dict[str, Any]],
     max_per_pmid: int = MAX_CHUNKS_PER_PMID,
 ) -> List[Dict[str, Any]]:
-    """Keep only the best available chunk per PMID for source-diverse evidence."""
+    """Keep only the best available chunk per paper for source-diverse evidence.
+
+    Keys by PMID when present, falling back to normalized title when PMID is
+    missing. Records lacking both PMID and title are not collapsed together
+    under a shared ``None`` key.
+    """
     counts: Dict[str, int] = {}
     out: List[Dict[str, Any]] = []
     for r in results:
-        pmid = r.get("pmid")
-        counts.setdefault(pmid, 0)
-        if counts[pmid] < max_per_pmid:
+        pmid = str(r.get("pmid") or "").strip()
+        if pmid:
+            key: Optional[str] = f"pmid:{pmid}"
+        else:
+            norm_title = " ".join(str(r.get("title") or "").casefold().split())
+            key = f"title:{norm_title}" if norm_title else None
+
+        if key is None:
             out.append(r)
-            counts[pmid] += 1
+            continue
+
+        counts.setdefault(key, 0)
+        if counts[key] < max_per_pmid:
+            out.append(r)
+            counts[key] += 1
     return out
 
 

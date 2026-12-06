@@ -1,4 +1,4 @@
-﻿import { AlertCircle, Clock, History, RotateCcw } from 'lucide-react';
+import { AlertCircle, Clock, History, RotateCcw } from 'lucide-react';
 import QueryBar from '../components/QueryBar';
 import ReportWorkspace from '../components/report/ReportWorkspace';
 import { VERDICT_STYLE } from '../components/ui';

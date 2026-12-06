@@ -71,6 +71,17 @@ def test_deduplication():
     # Production default: one distinct passage per PMID.
     deduped = deduplicate_by_pmid(results, max_per_pmid=1)
     assert len(deduped) == 3, "Should have 3 items (1 from each PMID)"
+
+    # Distinct titled papers with missing PMIDs must NOT collapse under a shared None key.
+    missing_pmid_results = [
+        {"chunk": "textA", "pmid": None, "title": "Paper Alpha", "rerank_score": 0.9},
+        {"chunk": "textB", "pmid": "", "title": "Paper Beta", "rerank_score": 0.85},
+        {"chunk": "textA2", "pmid": None, "title": "  paper   alpha ", "rerank_score": 0.8},
+        {"chunk": "textU1", "pmid": None, "title": "", "rerank_score": 0.75},
+        {"chunk": "textU2", "pmid": None, "title": None, "rerank_score": 0.72},
+    ]
+    deduped_missing = deduplicate_by_pmid(missing_pmid_results, max_per_pmid=1)
+    assert [r["chunk"] for r in deduped_missing] == ["textA", "textB", "textU1", "textU2"]
     
     print("[OK] test_deduplication passed")
 

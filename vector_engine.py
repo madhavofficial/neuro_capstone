@@ -349,6 +349,9 @@ def select_distinct_evidence(ranked_results, limit=TOP_K_FINAL):
     cross-encoder ranking: therefore it preserves the best available passage for
     each publication while returning at most ``limit`` distinct literature sources.
     """
+    if limit <= 0:
+        return []
+
     selected = []
     seen_sources = set()
     seen_texts = set()

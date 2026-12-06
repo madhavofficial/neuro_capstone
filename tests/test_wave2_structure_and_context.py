@@ -527,6 +527,9 @@ class TestRetrievalAndRankingFairness(unittest.TestCase):
         ranked = vector_engine.rerank("SNCA A53T", candidates, fake_ce)
 
         self.assertEqual([r["chunk_id"] for r in ranked], ["first", "distinct"])
+        # limit <= 0 must return an empty list without appending one item
+        self.assertEqual(vector_engine.select_distinct_evidence(candidates, limit=0), [])
+        self.assertEqual(vector_engine.select_distinct_evidence(candidates, limit=-1), [])
 
 
 if __name__ == "__main__":

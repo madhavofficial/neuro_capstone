@@ -569,7 +569,7 @@ function LiteratureDetail({ report }: { report: Report }) {
   if (report.papers.length === 0) {
     return (
       <Empty>
-        No ranked literature passages were retrieved for {report.gene} {report.variant}.
+        No matching publications were retrieved for {report.gene} {report.variant}.
         {report.literatureStatus ? ` Retrieval status: ${report.literatureStatus}.` : ''}
       </Empty>
     );
@@ -578,7 +578,7 @@ function LiteratureDetail({ report }: { report: Report }) {
   return (
     <div className="space-y-4">
       <p className="text-[13px] text-ink-subtle">
-        Showing {report.papers.length} cross-encoder reranked passage{report.papers.length === 1 ? '' : 's'} returned by the pipeline.
+        Showing {report.papers.length} distinct publication{report.papers.length === 1 ? '' : 's'} retrieved for {report.gene} {report.variant}.
       </p>
 
       <ol className="space-y-4">
