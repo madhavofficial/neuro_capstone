@@ -1053,6 +1053,7 @@ def analyze_protein(pdb_path, variant_code, *, chain_id: str | None = None, verb
             "delta_charge": d_charge
         },
         "structural_context_wt": {
+            "resolved_residue_index": int(res_id),
             "sasa": round(sasa, 2),
             "exposure": exposure,
             "secondary_structure": sec_struct,

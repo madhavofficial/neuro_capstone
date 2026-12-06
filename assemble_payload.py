@@ -540,6 +540,11 @@ def assemble_payload(
     physics_vector:    Optional[Dict[str, Any]] = None,
     rag_status:        str  = CM_RAG_NULL,
     clinical_context:  Optional[Dict[str, Any]] = None,
+    gene:              Optional[str] = None,
+    variant:           Optional[str] = None,
+    pdb_path:          Optional[str] = None,
+    corpus_chunks:     Optional[List[Dict[str, Any]]] = None,
+    clinvar_same_pos_records: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Orchestrate the assembly of a structured JSON payload.
@@ -628,6 +633,29 @@ def assemble_payload(
             "details": violations,
         }
 
+    # ── Step 6: Deterministic evidence_lean for true blank variants ──────────
+    # Sits beside the existing clinical record and never alters derive_global_status().
+    resolved_gene = gene or (clinical_context.get("gene") if isinstance(clinical_context, dict) else None)
+    resolved_variant = (
+        variant
+        or (clinical_context.get("variant") if isinstance(clinical_context, dict) else None)
+        or (physics_vector.get("variant") if isinstance(physics_vector, dict) else None)
+    )
+    if resolved_gene and resolved_variant and corpus_chunks is not None:
+        from evidence_lean import build_evidence_lean
+
+        payload["evidence_lean"] = build_evidence_lean(
+            gene=str(resolved_gene),
+            variant=str(resolved_variant),
+            clinical_context=clinical_context,
+            physics_vector=physics_vector,
+            corpus_chunks=corpus_chunks,
+            pdb_path=pdb_path,
+            clinvar_same_pos_records=clinvar_same_pos_records,
+        )
+    else:
+        payload["evidence_lean"] = None
+
     return payload
 
 
@@ -662,6 +690,11 @@ def run(
     physics_vector:   Optional[Dict[str, Any]] = None,
     rag_status:       str = CM_RAG_NULL,
     clinical_context: Optional[Dict[str, Any]] = None,
+    gene:             Optional[str] = None,
+    variant:          Optional[str] = None,
+    pdb_path:         Optional[str] = None,
+    corpus_chunks:    Optional[List[Dict[str, Any]]] = None,
+    clinvar_same_pos_records: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Complete pipeline: assemble, print summary, and save payload.
@@ -684,6 +717,11 @@ def run(
         physics_vector=physics_vector,
         rag_status=rag_status,
         clinical_context=clinical_context,
+        gene=gene,
+        variant=variant,
+        pdb_path=pdb_path,
+        corpus_chunks=corpus_chunks,
+        clinvar_same_pos_records=clinvar_same_pos_records,
     )
 
     final_path = output_path or OUTPUT_PATH

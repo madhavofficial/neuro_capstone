@@ -4,7 +4,7 @@
  * Every value shown in the UI is read from the /analyze response here,
  * so components stay presentational and nothing is invented client-side.
  */
-import type { AnalyzeResponse } from '../types/index.ts';
+import type { AnalyzeResponse, EvidenceLean, RelatedVariantRow, RelatedVariantTier } from '../types/index.ts';
 import { resolveVerdictHero, type VerdictType } from './verdictCard.ts';
 
 type Dict = Record<string, unknown>;
@@ -144,6 +144,43 @@ export interface Report {
     matrix: [string, string][];
     warnings: string[];
   };
+
+  evidenceLean: {
+    lean: EvidenceLean['lean'];
+    pillLabel: string;
+    basis: EvidenceLean['basis'];
+    basisLabel: string;
+    clinicalRecord: EvidenceLean['clinical_record'];
+    clinicalRecordLabel: string;
+    statement: string;
+    structuralGuess: {
+      lean: EvidenceLean['lean'];
+      pillLabel: string;
+      shortLabel: string;
+      signalsUsed: string[];
+      disagreeingSignals: string[];
+      statement: string;
+    };
+    closestVariantGuess: {
+      lean: EvidenceLean['lean'];
+      pillLabel: string;
+      shortLabel: string;
+      referenceVariant: string | null;
+      referenceClassification: string | null;
+      tier: 'same_position' | 'spatial_neighbor' | null;
+      distanceAngstrom: number | null;
+      sameChangeClass: boolean | null;
+      statement: string;
+    };
+    groups: Array<{
+      tier: RelatedVariantTier;
+      title: string;
+      subtitle: string;
+      rows: RelatedVariantRow[];
+      omitted: number;
+    }>;
+    totalRelated: number;
+  } | null;
 
   hasStructure: boolean;
 }
@@ -366,7 +403,11 @@ export function buildReport(data: AnalyzeResponse): Report {
   const rsid = str(dbsnp?.rsid);
   const chromosome = str(dbsnp?.chromosome);
   const genomicPos = num(dbsnp?.position);
-  const clingenUrl = str(clingen?.allele_id);
+  const rawClingenUrl = str(clingen?.allele_id);
+  const clingenUrl =
+    rawClingenUrl && !rawClingenUrl.startsWith('_:') && /(?:CA|PA)\d+/.test(rawClingenUrl)
+      ? rawClingenUrl
+      : null;
 
   const wtLetter = data.variant.match(/^[A-Za-z]/)?.[0]?.toUpperCase();
   const mutLetter = data.variant.match(/[A-Za-z]$/)?.[0]?.toUpperCase();
@@ -484,17 +525,117 @@ export function buildReport(data: AnalyzeResponse): Report {
 
   const bottomLine = str(structured?.executive_bottom_line);
 
+  /* Evidence-based computational hypothesis (true blank variants only) */
+  const rawEvidenceLean = data.evidence_lean ?? null;
+  const formatLeanWord = (v: EvidenceLean['lean']) =>
+    v === 'lean_pathogenic' ? 'LEAN PATHOGENIC' : v === 'lean_benign' ? 'LEAN BENIGN' : 'ABSTAIN';
+
+  const evidenceLean: Report['evidenceLean'] = rawEvidenceLean
+    ? (() => {
+        const lean = rawEvidenceLean.lean;
+        const pillLabel = `HYPOTHESIS · ${formatLeanWord(lean)}`;
+        const basisLabel =
+          rawEvidenceLean.basis === 'related_substitution'
+            ? 'Same-position related substitution'
+            : rawEvidenceLean.basis === 'computational'
+              ? 'Computational predictor only'
+              : 'No directional basis';
+        const clinicalRecordLabel =
+          rawEvidenceLean.clinical_record === 'not_found'
+            ? 'Not found'
+            : rawEvidenceLean.clinical_record === 'conflicting'
+              ? 'Conflicting'
+              : 'VUS';
+
+        const rawStruct = rawEvidenceLean.structural_computational_guess;
+        const structLean: EvidenceLean['lean'] = rawStruct?.lean ?? 'abstain';
+        const structuralGuess = {
+          lean: structLean,
+          pillLabel: `STRUCTURE & COMPUTATIONAL · ${formatLeanWord(structLean)}`,
+          shortLabel: formatLeanWord(structLean),
+          signalsUsed: Array.isArray(rawStruct?.signals_used) ? rawStruct.signals_used : [],
+          disagreeingSignals: Array.isArray(rawStruct?.disagreeing_signals)
+            ? rawStruct.disagreeing_signals
+            : [],
+          statement: rawStruct?.statement ?? rawEvidenceLean.statement,
+        };
+
+        const rawClosest = rawEvidenceLean.closest_known_variant_guess;
+        const closestLean: EvidenceLean['lean'] = rawClosest?.lean ?? lean;
+        const closestVariantGuess = {
+          lean: closestLean,
+          pillLabel: `CLOSEST KNOWN VARIANT · ${formatLeanWord(closestLean)}`,
+          shortLabel: formatLeanWord(closestLean),
+          referenceVariant: rawClosest?.reference_variant ?? null,
+          referenceClassification: rawClosest?.reference_classification ?? null,
+          tier: rawClosest?.tier ?? null,
+          distanceAngstrom:
+            typeof rawClosest?.distance_angstrom === 'number' ? rawClosest.distance_angstrom : null,
+          sameChangeClass:
+            typeof rawClosest?.same_change_class === 'boolean' ? rawClosest.same_change_class : null,
+          statement: rawClosest?.statement ?? rawEvidenceLean.statement,
+        };
+
+        const allRows = Array.isArray(rawEvidenceLean.related_variants)
+          ? rawEvidenceLean.related_variants
+          : [];
+        const omitted = rawEvidenceLean.omitted_counts ?? {};
+        const tierDefs: Array<{ tier: RelatedVariantTier; title: string; subtitle: string }> = [
+          {
+            tier: 'same_position',
+            title: 'Same position',
+            subtitle: 'Other amino-acid substitutions at this residue',
+          },
+          {
+            tier: 'same_domain',
+            title: 'Same domain',
+            subtitle: 'Catalogued missense variants in the same UniProt domain or region (display only)',
+          },
+          {
+            tier: 'spatial_neighbor',
+            title: 'Spatial neighbors (≤ 8 Å)',
+            subtitle: 'Catalogued variants on residues within 8 Å Cα on the wild-type structure',
+          },
+        ];
+        const groups = tierDefs.map((def) => ({
+          ...def,
+          rows: allRows.filter((r) => r.tier === def.tier),
+          omitted: Number(omitted[def.tier] ?? 0) || 0,
+        }));
+        return {
+          lean,
+          pillLabel,
+          basis: rawEvidenceLean.basis,
+          basisLabel,
+          clinicalRecord: rawEvidenceLean.clinical_record,
+          clinicalRecordLabel,
+          statement: rawEvidenceLean.statement,
+          structuralGuess,
+          closestVariantGuess,
+          groups,
+          totalRelated: allRows.length,
+        };
+      })()
+    : null;
+
   /* Provenance */
   const matrix = Object.entries(asDict(data.confidence_matrix) ?? {})
     .map(([k, v]) => [k, str(v) ?? JSON.stringify(v)] as [string, string]);
+
+  // For true blank variants, the Integrated call stays VUS (Uncertain significance)
+  // while the two non-diagnostic hypotheses are shown separately alongside it.
+  const resolvedVerdictType = evidenceLean ? 'VUS' : hero.verdictType;
+  const resolvedHeadline = evidenceLean
+    ? 'VUS (Uncertain significance)'
+    : verdictHeadline(hero.verdictTitle, hero.verdictType);
 
   return {
     gene: data.gene,
     variant: data.variant,
     position,
     verdict: {
-      type: hero.verdictType,
-      headline: verdictHeadline(hero.verdictTitle, hero.verdictType),
+      type: resolvedVerdictType,
+      headline: resolvedHeadline,
       description: hero.verdictDescription,
       bottomLine: bottomLine && bottomLine !== hero.verdictDescription ? bottomLine : null,
       hypothesis: hero.hypothesisLiteratureGap,
@@ -576,6 +717,7 @@ export function buildReport(data: AnalyzeResponse): Report {
       matrix,
       warnings: Object.values(data.warnings ?? {}).filter((w): w is string => Boolean(w)),
     },
+    evidenceLean,
     hasStructure: Boolean(data.pdb_content),
   };
 }

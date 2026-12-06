@@ -35,6 +35,174 @@ export default function ReportWorkspace({ data }: { data: AnalyzeResponse }) {
         {/* Masthead + 3 calibrated predictor instruments */}
         <VerdictBand report={report} onInspect={setInspector} />
 
+        {/* ── Two-Guess VUS Hypotheses & Related Variants (true blank variants only) ── */}
+        {report.evidenceLean && (
+          <section
+            aria-labelledby="sec-evidence-lean"
+            className="border-b border-line bg-tint/40 px-5 py-5 space-y-5"
+          >
+            <div className="flex flex-wrap items-baseline justify-between gap-3">
+              <div className="space-y-1">
+                <p className="kicker text-ink-subtle">Evidence-based VUS predictions · non-diagnostic</p>
+                <h2 id="sec-evidence-lean" className="font-serif text-[20px] font-medium text-ink">
+                  Two hypotheses beneath the VUS call
+                </h2>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                <span className="border border-line-strong bg-canvas px-2 py-0.5 text-ink-muted">
+                  Clinical record: {report.evidenceLean.clinicalRecordLabel}
+                </span>
+                <span className="border border-line-strong bg-canvas px-2 py-0.5 text-ink-muted">
+                  Integrated call: VUS
+                </span>
+              </div>
+            </div>
+
+            {/* Two side-by-side neutral hypothesis cards */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {/* Guess 1: Structure & Computational */}
+              <div className="border border-line-strong bg-canvas p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="kicker text-ink-subtle">Guess 1 · Structure & computational</span>
+                  <span className="border border-line-strong bg-tint px-2 py-0.5 font-mono text-[11px] font-semibold text-ink">
+                    {report.evidenceLean.structuralGuess.shortLabel}
+                  </span>
+                </div>
+                <p className="text-[13.5px] leading-relaxed text-ink">
+                  {report.evidenceLean.structuralGuess.statement}
+                </p>
+                {(report.evidenceLean.structuralGuess.signalsUsed.length > 0 ||
+                  report.evidenceLean.structuralGuess.disagreeingSignals.length > 0) && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {report.evidenceLean.structuralGuess.signalsUsed.map((sig) => (
+                      <span
+                        key={sig}
+                        className="border border-line bg-tint/60 px-2 py-0.5 font-mono text-[10.5px] text-ink-muted"
+                      >
+                        {sig}
+                      </span>
+                    ))}
+                    {report.evidenceLean.structuralGuess.disagreeingSignals.map((sig) => (
+                      <span
+                        key={sig}
+                        className="border border-dashed border-line-strong bg-canvas px-2 py-0.5 font-mono text-[10.5px] text-ink-subtle"
+                      >
+                        {sig}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Guess 2: Closest Known Variant */}
+              <div className="border border-line-strong bg-canvas p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="kicker text-ink-subtle">Guess 2 · Closest known variant</span>
+                  <span className="border border-line-strong bg-tint px-2 py-0.5 font-mono text-[11px] font-semibold text-ink">
+                    {report.evidenceLean.closestVariantGuess.shortLabel}
+                  </span>
+                </div>
+                <p className="text-[13.5px] leading-relaxed text-ink">
+                  {report.evidenceLean.closestVariantGuess.statement}
+                </p>
+                {report.evidenceLean.closestVariantGuess.referenceVariant && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5 font-mono text-[10.5px] text-ink-muted">
+                    <span className="border border-line bg-tint/60 px-2 py-0.5 font-semibold text-ink">
+                      {report.gene} {report.evidenceLean.closestVariantGuess.referenceVariant}
+                    </span>
+                    <span className="border border-line bg-tint/60 px-2 py-0.5">
+                      {report.evidenceLean.closestVariantGuess.tier === 'same_position'
+                        ? 'Same position'
+                        : report.evidenceLean.closestVariantGuess.distanceAngstrom !== null
+                          ? `${report.evidenceLean.closestVariantGuess.distanceAngstrom.toFixed(1)} Å Cα`
+                          : 'Spatial neighbor'}
+                    </span>
+                    {report.evidenceLean.closestVariantGuess.referenceClassification && (
+                      <span className="border border-line bg-tint/60 px-2 py-0.5">
+                        {report.evidenceLean.closestVariantGuess.referenceClassification}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Related variants grouped by tier (explicit empty state when empty) */}
+            <div className="space-y-4 pt-1">
+              <div className="flex items-baseline justify-between gap-2">
+                <h3 className="kicker text-ink-subtle">Related variants (same gene)</h3>
+                <span className="font-mono text-[11px] text-ink-faint">
+                  {report.evidenceLean.totalRelated} listed
+                </span>
+              </div>
+
+              {report.evidenceLean.totalRelated === 0 ? (
+                <div className="border border-dashed border-line-strong bg-canvas/60 px-4 py-3 text-[13px] text-ink-muted">
+                  No catalogued same-position, same-domain, or ≤ 8 Å spatial neighbor variants were found for {report.gene} {report.variant}.
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {report.evidenceLean.groups.map((group) => (
+                    <div key={group.tier} className="space-y-2">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-line pb-1">
+                        <div>
+                          <h4 className="font-mono text-[12px] font-semibold uppercase tracking-wide text-ink">
+                            {group.title}
+                          </h4>
+                          <p className="text-[12px] text-ink-faint">{group.subtitle}</p>
+                        </div>
+                        <span className="font-mono text-[11px] text-ink-faint">
+                          {group.rows.length} shown
+                          {group.omitted > 0 ? ` · +${group.omitted} omitted` : ''}
+                        </span>
+                      </div>
+
+                      {group.rows.length === 0 ? (
+                        <p className="text-[12.5px] italic text-ink-faint">
+                          No catalogued variants in this tier.
+                        </p>
+                      ) : (
+                        <ul className="divide-y divide-line border border-line bg-canvas">
+                          {group.rows.map((row) => (
+                            <li
+                              key={`${row.tier}-${row.gene}-${row.variant}`}
+                              className="flex flex-col gap-1 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono text-[13px] font-semibold text-ink">
+                                    {row.gene} {row.variant}
+                                  </span>
+                                  {row.tier === 'same_position' && row.same_change_class !== null && (
+                                    <span className="border border-line-strong bg-tint px-1.5 py-0.5 font-mono text-[10.5px] text-ink-muted">
+                                      {row.same_change_class ? 'same change class' : 'different change class'}
+                                    </span>
+                                  )}
+                                  {row.tier === 'spatial_neighbor' && row.distance_angstrom !== null && (
+                                    <span className="font-mono text-[11px] text-ink-subtle tabular">
+                                      {row.distance_angstrom.toFixed(1)} Å
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[12.5px] text-ink-muted">{row.why}</p>
+                              </div>
+                              <div className="shrink-0 text-left sm:text-right">
+                                <span className="inline-block border border-line bg-tint/60 px-2 py-0.5 font-mono text-[11px] text-ink-muted">
+                                  {row.their_classification}
+                                </span>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
         {/* ── Asymmetric two-column dossier ───────────────────────────────── */}
         <div className="grid grid-cols-1 gap-10 pt-8 lg:grid-cols-[minmax(0,1.12fr)_minmax(380px,0.88fr)] lg:gap-0">
           {/* ── LEFT COLUMN: Editorial Research Dossier ───────────────────── */}

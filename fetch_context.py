@@ -880,6 +880,116 @@ def get_clinvar_direct(gene: str, variant_code: str, *, uniprot_id: str | None =
         return None
 
 
+def get_clinvar_same_position_variants(
+    gene: str,
+    pos: int,
+    wt_aa: str,
+    exclude_alt_aa: str,
+    *,
+    retmax: int = 50,
+) -> list[dict]:
+    """Single-call NCBI ClinVar lookup for other missense substitutions at `pos` in `gene`.
+
+    Intended to be invoked from orchestration ONLY after a variant is confirmed
+    to be a true blank variant. Searches the residue position without an alt
+    amino acid (no wildcard) and returns only other missense substitutions at
+    `pos`, strictly excluding `exclude_alt_aa`. Returns `[]` on any error.
+    """
+    if not gene or not wt_aa or not isinstance(pos, int) or pos <= 0:
+        return []
+
+    wt1 = str(wt_aa).strip().upper()
+    excl1 = str(exclude_alt_aa or "").strip().upper()
+    wt3 = AA_MAP.get(wt1)
+    if not wt3:
+        return []
+
+    search_term = f"{gene}[gene] AND ({wt3}{pos} OR {wt1}{pos})"
+    try:
+        search_params = {
+            "db": "clinvar",
+            "term": search_term,
+            "retmode": "json",
+            "retmax": str(max(int(retmax), 25)),
+            "tool": "NeuroCapstone",
+            "email": "research@example.com",
+        }
+        search_resp = requests.get(CLINVAR_ESEARCH, params=search_params, timeout=10)
+        if search_resp.status_code != 200:
+            return []
+        id_list = search_resp.json().get("esearchresult", {}).get("idlist", [])
+        if not id_list:
+            return []
+
+        summary_params = {
+            "db": "clinvar",
+            "id": ",".join(str(x) for x in id_list),
+            "retmode": "json",
+            "tool": "NeuroCapstone",
+            "email": "research@example.com",
+        }
+        summary_resp = requests.get(CLINVAR_ESUMMARY, params=summary_params, timeout=10)
+        if summary_resp.status_code != 200:
+            return []
+        summaries = summary_resp.json().get("result", {})
+
+        pat_three = re.compile(
+            rf"(?<![A-Za-z0-9])(?:p\.)?{re.escape(wt3)}{pos}([A-Za-z]{{3}})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
+        pat_one = re.compile(
+            rf"(?<![A-Za-z0-9])(?:p\.)?{re.escape(wt1)}{pos}([A-Z])(?![A-Za-z0-9])"
+        )
+
+        found: dict[str, dict] = {}
+        for record_id in summaries.get("uids", []):
+            record = summaries.get(str(record_id), {})
+            if not isinstance(record, dict):
+                continue
+
+            # Prefer explicit title / protein_change fields before scanning full record
+            candidates_text = " ".join(
+                str(record.get(k) or "") for k in ("title", "protein_change")
+            )
+            if not candidates_text.strip():
+                candidates_text = json.dumps(record)
+
+            alt1_found: str | None = None
+            for m3 in pat_three.finditer(candidates_text):
+                cand3 = m3.group(1).upper()
+                if cand3 in AA_MAP_REV and AA_MAP_REV[cand3] != wt1:
+                    alt1_found = AA_MAP_REV[cand3]
+                    break
+            if alt1_found is None:
+                for m1 in pat_one.finditer(candidates_text):
+                    cand1 = m1.group(1).upper()
+                    if cand1 in AA_MAP and cand1 != wt1:
+                        alt1_found = cand1
+                        break
+
+            if not alt1_found or alt1_found == excl1:
+                continue
+
+            vcode = f"{wt1}{pos}{alt1_found}"
+            classification = record.get("germline_classification", {}) or {}
+            sig = str(classification.get("description") or "").strip() or "not_found"
+            acc = record.get("accession_version") or record.get("accession")
+
+            if vcode not in found:
+                found[vcode] = {
+                    "variant": vcode,
+                    "clinical_significance": sig,
+                    "accession": acc,
+                    "variation_id": str(record_id),
+                    "source": "NCBI_ClinVar_SamePosition",
+                }
+
+        return list(found.values())
+    except Exception as exc:
+        logger.warning("ClinVar same-position lookup failed for %s %s%s: %s", gene, wt1, pos, exc)
+        return []
+
+
 def _reset_lovd_host_state() -> None:
     """Reset cached LOVD host reachability state (primarily for tests)."""
     global _lovd_host_down_until
@@ -966,29 +1076,47 @@ def get_lovd_variants(gene: str, variant_code: str):
         if resp.status_code == 200:
             try:
                 data = resp.json()
-                # LOVD API typically returns list of variants
-                if isinstance(data, list) and len(data) > 0:
-                    print(f"      [OK] LOVD: Found {len(data)} variant(s)")
-                    return {
-                        "source": "LOVD",
-                        "database_coverage": True,
-                        "search_term": term,
-                        "variants_found": len(data),
-                        "clinical_relevance": "Variant documented in LOVD",
-                        "first_variant": data[0] if data else None,
-                    }
-                # Sometimes returns dict with data key
-                elif isinstance(data, dict):
-                    if "data" in data and data["data"]:
-                        variants = data["data"]
-                        print(f"      [OK] LOVD: Found {len(variants)} variant(s)")
+                raw_variants = (
+                    data
+                    if isinstance(data, list)
+                    else (data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), list) else [])
+                )
+                if raw_variants:
+                    # LOVD's /variants/{gene} endpoint can ignore the protein filter and
+                    # return all variants in the gene; keep only records matching this exact substitution.
+                    expected_3 = f"{AA_MAP.get(old_aa, old_aa)}{pos}{AA_MAP.get(new_aa, new_aa)}"
+                    expected_1 = f"{old_aa}{pos}{new_aa}"
+                    lovd_var_pat = re.compile(
+                        rf"(?<![A-Za-z0-9])(?:p\.)?\(?({re.escape(expected_3)}|{re.escape(expected_1)})\)?(?![A-Za-z0-9])",
+                        re.IGNORECASE,
+                    )
+                    matched_variants = []
+                    for item in raw_variants:
+                        if not isinstance(item, dict):
+                            continue
+                        vot = item.get("variants_on_transcripts")
+                        protein_texts = []
+                        if isinstance(vot, dict):
+                            for tr_info in vot.values():
+                                if isinstance(tr_info, dict):
+                                    for pk in ("protein", "Protein", "VariantOnTranscript/Protein"):
+                                        if tr_info.get(pk):
+                                            protein_texts.append(str(tr_info[pk]))
+                        for pk in ("protein", "Protein", "VariantOnTranscript/Protein"):
+                            if item.get(pk):
+                                protein_texts.append(str(item[pk]))
+                        if any(lovd_var_pat.search(pt) for pt in protein_texts):
+                            matched_variants.append(item)
+
+                    if matched_variants:
+                        print(f"      [OK] LOVD: Found {len(matched_variants)} matching variant(s)")
                         return {
                             "source": "LOVD",
                             "database_coverage": True,
                             "search_term": term,
-                            "variants_found": len(variants),
+                            "variants_found": len(matched_variants),
                             "clinical_relevance": "Variant documented in LOVD",
-                            "first_variant": variants[0] if variants else None,
+                            "first_variant": matched_variants[0],
                         }
             except json.JSONDecodeError:
                 continue
@@ -1052,9 +1180,11 @@ def get_clingenreg_allele(gene: str, variant_code: str, *, genomic_mapping=None,
             if resp.status_code == 200:
                 try:
                     data = resp.json()
-                    # ClinGen returns a single allele object when found
+                    # ClinGen returns a single allele object when found; ignore JSON-LD blank nodes (e.g. "_:PA")
                     if isinstance(data, dict) and data.get("@id"):
-                        ca_id = data.get("@id", "")
+                        ca_id = str(data.get("@id", "")).strip()
+                        if not ca_id or ca_id.startswith("_:") or not re.search(r"(?:CA|PA)\d+", ca_id):
+                            continue
                         print(f"      [OK] ClinGen: Found allele {ca_id}")
                         return {
                             "source": "ClinGen_Allele_Registry",
@@ -1454,6 +1584,135 @@ def extract_uniprot_variant_annotation(
     }
 
 
+def extract_uniprot_features_summary(uniprot_data: dict | None) -> dict:
+    """Extract compact UniProt domains/regions and catalogued missense variants.
+
+    Reads only the already-fetched `uniprot_data` dict (zero extra HTTP calls)
+    for use by `evidence_lean.py` same_position, same_domain, and spatial_neighbor tiers.
+    """
+    if not isinstance(uniprot_data, dict):
+        return {"domains_regions": [], "catalogued_variants": []}
+
+    features = uniprot_data.get("features") or []
+    if not isinstance(features, list):
+        return {"domains_regions": [], "catalogued_variants": []}
+
+    acronym_map = _build_uniprot_disease_acronym_map(uniprot_data)
+    domains_regions: list[dict] = []
+    catalogued_variants: list[dict] = []
+    seen_variants: set[str] = set()
+
+    for feat in features:
+        if not isinstance(feat, dict):
+            continue
+        raw_type = str(feat.get("type") or "").strip()
+        ftype = raw_type.lower()
+        start, end = _extract_feature_bounds(feat)
+        if start is None or end is None:
+            continue
+
+        if ftype in {"domain", "region"} and end >= start:
+            domains_regions.append({
+                "type": raw_type,
+                "description": str(feat.get("description") or "").strip(),
+                "start": int(start),
+                "end": int(end),
+            })
+            continue
+
+        if ftype != "natural variant":
+            continue
+        if start != end:
+            continue
+
+        alt_seq = feat.get("alternativeSequence") or {}
+        if not isinstance(alt_seq, dict):
+            continue
+        orig = str(alt_seq.get("originalSequence") or "").strip().upper()
+        alts = [str(a).strip().upper() for a in (alt_seq.get("alternativeSequences") or []) if a]
+        if len(orig) != 1 or orig not in AA_MAP:
+            continue
+
+        feature_id = str(feat.get("featureId") or "").strip() or None
+        description = str(feat.get("description") or "").strip()
+
+        # Classify this UniProt Natural variant using the same rules as extract_uniprot_variant_annotation
+        dbsnp_id = None
+        for xref in feat.get("featureCrossReferences") or []:
+            if isinstance(xref, dict) and str(xref.get("database") or "").strip().lower() == "dbsnp" and xref.get("id"):
+                dbsnp_id = str(xref["id"]).strip()
+                break
+        if not dbsnp_id and description:
+            m_rs = re.search(r"\bdbSNP:(rs\d+)\b", description, flags=re.IGNORECASE)
+            if m_rs:
+                dbsnp_id = m_rs.group(1)
+
+        diseases: list[str] = []
+        for clause in [c.strip() for c in description.split(";") if c.strip()]:
+            cl_lower = clause.lower()
+            if cl_lower.startswith("dbsnp:"):
+                continue
+            if cl_lower.startswith("in "):
+                rest = clause[3:].strip()
+                rest_lower = rest.lower()
+                if rest and not any(rest_lower.startswith(p) for p in _UNIPROT_NON_DISEASE_IN_PREFIXES):
+                    diseases.append(rest)
+            elif clause.upper() in acronym_map:
+                diseases.append(acronym_map[clause.upper()])
+
+        desc_no_dbsnp = re.sub(
+            r"\bin\s+dbSNP:rs\d+\b|\bdbSNP:rs\d+\b", "", description, flags=re.IGNORECASE
+        ).strip(" ;,.")
+        desc_lower = desc_no_dbsnp.lower()
+        has_benign_cue = any(
+            cue in desc_lower
+            for cue in ("likely benign", "benign", "polymorphism", "no effect", "not associated with")
+        )
+        has_uncertain_cue = any(
+            cue in desc_lower
+            for cue in ("uncertain", "unknown significance", "susceptibility", "risk factor")
+        )
+        if diseases and not has_benign_cue and not has_uncertain_cue:
+            classification = "LP/P"
+            clinical_significance = "Likely pathogenic/Pathogenic (UniProt curated)"
+        elif has_uncertain_cue:
+            classification = "US"
+            clinical_significance = "Uncertain significance (UniProt curated)"
+        elif has_benign_cue or (dbsnp_id and not diseases and not desc_lower):
+            classification = "LB/B"
+            clinical_significance = "Likely benign/Benign (UniProt curated)"
+        else:
+            classification = "US"
+            clinical_significance = "Uncertain significance (UniProt curated)"
+
+        for alt in alts:
+            if len(alt) != 1 or alt not in AA_MAP or alt == orig:
+                continue
+            vcode = f"{orig}{int(start)}{alt}"
+            if vcode in seen_variants:
+                continue
+            seen_variants.add(vcode)
+            catalogued_variants.append({
+                "variant": vcode,
+                "pos": int(start),
+                "wt_aa": orig,
+                "alt_aa": alt,
+                "feature_id": feature_id,
+                "classification": classification,
+                "clinical_significance": clinical_significance,
+            })
+
+    seq_block = uniprot_data.get("sequence") or {}
+    seq_val = seq_block.get("value") if isinstance(seq_block, dict) else None
+    seq_len = len(seq_val) if isinstance(seq_val, str) and seq_val else None
+
+    return {
+        "domains_regions": domains_regions,
+        "catalogued_variants": catalogued_variants,
+        "sequence_length": seq_len,
+    }
+
+
 def get_variant_specific_context(
     gene: str,
     variant_code: str,
@@ -1740,6 +1999,7 @@ def fetch_all_context(protein_name, variant_input=None):
     precision_data = get_opentargets_validation(gene)
     
     # 4. Structure the Final Report
+    uniprot_features_summary = extract_uniprot_features_summary(uniprot_data) if uniprot_data else None
     context_data = {
         "gene": gene,
         "uniprot_id": uid,
@@ -1748,6 +2008,7 @@ def fetch_all_context(protein_name, variant_input=None):
         "alphamissense_sniper": am_data,
         "clinvar": clinvar_data,
         "uniprot_variant": uniprot_variant if variant_input else None,
+        "uniprot_features_summary": uniprot_features_summary,
         "lovd": lovd_data if variant_input else None,
         "clingenreg": clingenreg_data if variant_input else None,
         "dbsnp": dbsnp_data if variant_input else None,

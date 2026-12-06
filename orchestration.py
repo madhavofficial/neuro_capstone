@@ -194,6 +194,11 @@ def phase_4_assemble_payload(
     physics_vector: Optional[Dict[str, Any]] = None,
     rag_status: str = "NULL_RESULTS",
     clinical_context: Optional[Dict[str, Any]] = None,
+    gene: Optional[str] = None,
+    variant: Optional[str] = None,
+    pdb_path: Optional[str] = None,
+    corpus_chunks: Optional[List[Dict[str, Any]]] = None,
+    clinvar_same_pos_records: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Execute assemble_payload module.
@@ -235,6 +240,11 @@ def phase_4_assemble_payload(
             physics_vector=physics_vector,
             rag_status=rag_status,
             clinical_context=clinical_context,
+            gene=gene,
+            variant=variant,
+            pdb_path=pdb_path,
+            corpus_chunks=corpus_chunks,
+            clinvar_same_pos_records=clinvar_same_pos_records,
         )
 
         status = payload["status"]
@@ -269,6 +279,7 @@ def run_full_pipeline(
     physics_path: Optional[str] = None,
     mechanism_tags: Optional[List[str]] = None,
     clinical_context: Optional[Dict[str, Any]] = None,
+    pdb_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute the complete evidence pipeline in strict sequence.
@@ -400,6 +411,39 @@ def run_full_pipeline(
 
             # Phase 4: Assemble Payload (target-specific output path to avoid cross-target overwrites)
             if 4 not in skip_phases:
+                # Load the pre-threshold chunked corpus so evidence_lean can verify blankness
+                # before the confidence filter. A missing corpus stays None (never counts as blank).
+                corpus_chunks: Optional[List[Dict[str, Any]]] = None
+                if chunked_path and os.path.isfile(chunked_path):
+                    try:
+                        with open(chunked_path, "r", encoding="utf-8") as cf:
+                            loaded_chunks = json.load(cf)
+                        if isinstance(loaded_chunks, list):
+                            corpus_chunks = loaded_chunks
+                    except Exception as exc:
+                        logger.warning(f"[WARN]  Could not load chunked corpus for blank check: {exc}")
+
+                # Single ClinVar same-position query ONLY after true blank check passes
+                clinvar_same_pos_records: Optional[List[Dict[str, Any]]] = None
+                try:
+                    from evidence_lean import (
+                        _parse_missense,
+                        is_true_blank_variant,
+                        resolve_target_residue_index,
+                    )
+                    if is_true_blank_variant(variant, clinical_context, corpus_chunks):
+                        parsed_v = _parse_missense(variant)
+                        resolved_pos = resolve_target_residue_index(variant, physics_dict)
+                        if parsed_v and resolved_pos is not None:
+                            wt_1, _, alt_1 = parsed_v
+                            from fetch_context import get_clinvar_same_position_variants
+                            clinvar_same_pos_records = get_clinvar_same_position_variants(
+                                gene, resolved_pos, wt_1, alt_1
+                            )
+                except Exception as exc:
+                    logger.warning(f"[WARN]  Same-position ClinVar lookup skipped: {exc}")
+                    clinvar_same_pos_records = []
+
                 payload_output_path = os.path.join(_PROJECT_DATA_DIR, "payloads", f"{target_id}_payload.json")
                 payload = phase_4_assemble_payload(
                     query, ranked_results, confidence_threshold,
@@ -407,6 +451,11 @@ def run_full_pipeline(
                     physics_vector=physics_dict,
                     rag_status=_rag_status,
                     clinical_context=clinical_context,
+                    gene=gene,
+                    variant=variant,
+                    pdb_path=pdb_path,
+                    corpus_chunks=corpus_chunks,
+                    clinvar_same_pos_records=clinvar_same_pos_records,
                 )
             else:
                 logger.info("[SKIP]  Skipping Phase 4")

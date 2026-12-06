@@ -128,6 +128,9 @@ class AnalyzeResponse(BaseModel):
     structured_reasoning: Optional[Dict[str, Any]] = None
     reasoning_model: Optional[str] = None
 
+    # Deterministic computational hypothesis for true blank variants (separate from clinical verdict)
+    evidence_lean: Optional[Dict[str, Any]] = None
+
     warnings: Optional[Dict[str, str]] = None
 
 
@@ -750,6 +753,7 @@ async def analyze_variant(
 
     payload_note: Optional[str] = None
     llm_directive: Optional[str] = None
+    evidence_lean: Optional[Dict[str, Any]] = None
 
     try:
 
@@ -765,6 +769,7 @@ async def analyze_variant(
             confidence_threshold=0.7,
             physics_path=physics_path,
             clinical_context=context_data,
+            pdb_path=resolved_pdb_path,
         )
 
         if isinstance(
@@ -793,6 +798,12 @@ async def analyze_variant(
             llm_directive = (
                 evidence_payload.get(
                     "llm_directive"
+                )
+            )
+
+            evidence_lean = (
+                evidence_payload.get(
+                    "evidence_lean"
                 )
             )
 
@@ -826,6 +837,7 @@ async def analyze_variant(
             evidence=evidence,
             status=pipeline_status,
             llm_directive=llm_directive,
+            evidence_lean=evidence_lean,
         )
         if reasoning_res:
             clinical_narrative = reasoning_res.get("unstructured_verdict") or clinical_narrative
@@ -874,5 +886,6 @@ async def analyze_variant(
         clinical_narrative=clinical_narrative,
         structured_reasoning=structured_reasoning,
         reasoning_model=reasoning_model,
+        evidence_lean=evidence_lean,
         warnings=warnings if warnings else None,
     )

@@ -66,13 +66,31 @@ export default function VerdictBand({
           </div>
         </div>
 
-        {/* Verdict stamp + Provenance */}
+        {/* Verdict stamp + Two neutral hypothesis pills + Provenance */}
         <div className="flex shrink-0 flex-wrap items-end justify-between gap-4 lg:flex-col lg:items-end">
-          <div className={`border-l-[3px] pl-3.5 ${tone.border}`}>
-            <p className="kicker">Integrated call</p>
-            <p className={`mt-0.5 font-serif text-[26px] font-semibold leading-none tracking-[-0.015em] ${tone.text}`}>
-              {verdict.headline}
-            </p>
+          <div className="flex flex-col items-start gap-2.5 lg:items-end">
+            <div className={`border-l-[3px] pl-3.5 ${tone.border}`}>
+              <p className="kicker">Integrated call</p>
+              <p className={`mt-0.5 font-serif text-[26px] font-semibold leading-none tracking-[-0.015em] ${tone.text}`}>
+                {verdict.headline}
+              </p>
+            </div>
+            {report.evidenceLean && (
+              <div className="flex flex-wrap items-center gap-1.5 lg:justify-end">
+                <span
+                  className="inline-flex items-center border border-line-strong bg-tint px-2 py-0.5 font-mono text-[10.5px] font-semibold tracking-wide text-ink"
+                  title="Guess 1: Non-diagnostic hypothesis from AlphaMissense, ThermoMPNN ΔΔG, and WT structural context"
+                >
+                  {report.evidenceLean.structuralGuess.pillLabel}
+                </span>
+                <span
+                  className="inline-flex items-center border border-line-strong bg-tint px-2 py-0.5 font-mono text-[10.5px] font-semibold tracking-wide text-ink"
+                  title="Guess 2: Non-diagnostic hypothesis from closest known pathogenic or benign variant (same position or ≤ 8 Å Cα)"
+                >
+                  {report.evidenceLean.closestVariantGuess.pillLabel}
+                </span>
+              </div>
+            )}
           </div>
 
           <button

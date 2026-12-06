@@ -288,6 +288,7 @@ def construct_reasoning_prompt(
     evidence: List[Dict[str, Any]],
     status: Optional[str] = None,
     llm_directive: Optional[str] = None,
+    evidence_lean: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Construct a rigorous, grounded clinical reasoning prompt."""
     physics_dict = _safe_dict(physics_data)
@@ -302,7 +303,10 @@ def construct_reasoning_prompt(
     plddt = struct_ctx.get("plddt_confidence", struct_ctx.get("plddt", "Unavailable"))
     raw_ddg = physics_dict.get("monomer_ddg")
     if isinstance(raw_ddg, (int, float)) and not isinstance(raw_ddg, bool):
-        ddg_str = f"{raw_ddg:+.2f} kcal/mol (positive = destabilising; >= +1.00 severe)"
+        ddg_str = (
+            f"{raw_ddg:+.2f} kcal/mol "
+            "(positive is destabilising, >= +1.00 severe; <= -1.00 is stabilising)"
+        )
     else:
         ddg_str = "Unavailable"
 
@@ -379,6 +383,28 @@ def construct_reasoning_prompt(
             "Frame any structural/computational lean as a hypothesis, not a literature-confirmed diagnosis."
         )
 
+    evidence_lean_block = ""
+    if isinstance(evidence_lean, dict):
+        # Pass only the two user-facing guesses, clinical_record, and related_variants;
+        # omit legacy top-level lean/basis/statement so the model does not narrate a third lean.
+        prompt_lean_view = {
+            "clinical_record": evidence_lean.get("clinical_record"),
+            "structural_computational_guess": evidence_lean.get("structural_computational_guess"),
+            "closest_known_variant_guess": evidence_lean.get("closest_known_variant_guess"),
+            "related_variants": evidence_lean.get("related_variants", []),
+        }
+        lean_json = json.dumps(prompt_lean_view, indent=2, ensure_ascii=False)
+        evidence_lean_block = (
+            "\n\n=== 4. DETERMINISTIC COMPUTATIONAL HYPOTHESES (READ-ONLY — DO NOT MODIFY) ===\n"
+            f"{lean_json}\n"
+            "Rules for Section 4:\n"
+            "- Follow `structural_computational_guess` and `closest_known_variant_guess` in your narrative without contradicting them.\n"
+            "- The `related_variants` list is display context only and does not change either guess.\n"
+            "- Do NOT override either guess, do NOT invent any related variant not listed above, "
+            "and do NOT cite any PMID that was not retrieved for the queried variant in Section 3.\n"
+            "- Keep the clinical classification of the queried variant as VUS / not found."
+        )
+
     prompt = f"""You are a senior clinical bioinformatician and structural biologist specializing in neurodegenerative diseases.
 Analyze the following multi-modal evidence for the missense variant {gene} {variant}.
 
@@ -397,7 +423,7 @@ Analyze the following multi-modal evidence for the missense variant {gene} {vari
 - AlphaMissense Pathogenicity: Score {am_score} ({am_class}){uniprot_line}{status_note}
 
 === 3. RERANKED PEER-REVIEWED LITERATURE (Phase 6 Dual-RAG) ===
-{evidence_str}
+{evidence_str}{evidence_lean_block}
 
 === INSTRUCTIONS ===
 Generate a dual-output clinical synthesis strictly adhering to the JSON schema below.
@@ -441,6 +467,7 @@ def generate_reasoning(
     evidence: Optional[List[Dict[str, Any]]] = None,
     status: Optional[str] = None,
     llm_directive: Optional[str] = None,
+    evidence_lean: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Execute Phase 8 LLM Reasoning via OpenRouter with API key pool rotation and multi-model cascading.
@@ -451,10 +478,14 @@ def generate_reasoning(
 
     if not api_keys:
         logger.warning("No OpenRouter API keys found. Using local deterministic reasoning engine.")
-        return _fallback_reasoning(gene, variant, physics_data, context_data, evidence, status, "Local Deterministic Synthesis (No API Keys)")
+        res = _fallback_reasoning(gene, variant, physics_data, context_data, evidence, status, "Local Deterministic Synthesis (No API Keys)")
+        res["evidence_lean"] = evidence_lean
+        return res
 
     prompt = construct_reasoning_prompt(
-        gene, variant, physics_data, context_data, evidence, status, llm_directive=llm_directive
+        gene, variant, physics_data, context_data, evidence, status,
+        llm_directive=llm_directive,
+        evidence_lean=evidence_lean,
     )
     
     preferred = get_preferred_model()
@@ -504,11 +535,16 @@ def generate_reasoning(
                             sanitized_narrative, sanitized_structured = validate_and_sanitize_reasoning(
                                 unstructured, structured, evidence
                             )
+                            # Strip any model-emitted lean keys; always keep deterministic evidence_lean
+                            if isinstance(sanitized_structured, dict):
+                                sanitized_structured.pop("lean", None)
+                                sanitized_structured.pop("evidence_lean", None)
 
                             logger.info(f"OpenRouter reasoning successfully generated via [{model_id}] with Key #{key_idx}.")
                             return {
                                 "unstructured_verdict": sanitized_narrative,
                                 "structured_data": sanitized_structured,
+                                "evidence_lean": evidence_lean,
                                 "model_used": model_id,
                                 "source": f"OpenRouter ({model_id} via Key #{key_idx})",
                             }
@@ -527,7 +563,9 @@ def generate_reasoning(
         logger.warning(f"All {len(api_keys)} API key(s) exhausted on [{model_id}]. Cascading to next model tier...")
 
     logger.warning("All models and API keys exhausted. Utilizing local deterministic reasoning engine.")
-    return _fallback_reasoning(gene, variant, physics_data, context_data, evidence, status, "Local Deterministic Synthesis (All Keys & Models Exhausted)")
+    res = _fallback_reasoning(gene, variant, physics_data, context_data, evidence, status, "Local Deterministic Synthesis (All Keys & Models Exhausted)")
+    res["evidence_lean"] = evidence_lean
+    return res
 
 
 def _fallback_reasoning(
