@@ -1,2 +1,0 @@
-model,n_runs,completion_rate,prediction_accuracy,pathogenic_benign_agreement,pathogenic_benign_macro_agreement,citation_validity,unsupported_claim_rate,json_schema_validity,vus_uncertainty_preservation,scope_mistake_rate
-GPT-OSS 120B,19,1.0,0.875,0.875,0.7143,0.6533,0.3467,1.0,,0.0526
