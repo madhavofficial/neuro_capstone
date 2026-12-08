@@ -115,7 +115,10 @@ class TestDbsnpCitationsIntoEvidence(unittest.TestCase):
                     "source": "dbsnp_citation",
                 },
             ]
-            (lit_dir / "TTR_G26S_corpus.json").write_text(json.dumps(corpus), encoding="utf-8")
+            from assemble_payload import canonical_target_id
+
+            tid = canonical_target_id("TTR", "G26S")
+            (lit_dir / f"{tid}_corpus.json").write_text(json.dumps(corpus), encoding="utf-8")
 
             chunked_path = pipeline.process_literature_json("TTR", "G26S", literature_dir=str(lit_dir))
             chunks = json.loads(Path(chunked_path).read_text(encoding="utf-8"))

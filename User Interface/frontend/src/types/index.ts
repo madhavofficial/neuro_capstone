@@ -17,6 +17,52 @@ export interface LiteratureEvidence {
   [key: string]: unknown;
 }
 
+export type RelatedVariantTier = 'same_position' | 'same_domain' | 'spatial_neighbor';
+
+export interface RelatedVariantRow {
+  gene: string;
+  variant: string;
+  tier: RelatedVariantTier;
+  why: string;
+  distance_angstrom: number | null;
+  their_classification: string;
+  same_change_class: boolean | null;
+}
+
+export type EvidenceLeanValue = 'lean_pathogenic' | 'lean_benign' | 'abstain';
+
+export interface StructuralComputationalGuess {
+  lean: EvidenceLeanValue;
+  signals_used: string[];
+  disagreeing_signals?: string[];
+  statement: string;
+}
+
+export interface ClosestKnownVariantGuess {
+  lean: EvidenceLeanValue;
+  reference_variant: string | null;
+  reference_classification: string | null;
+  tier: 'same_position' | 'spatial_neighbor' | null;
+  distance_angstrom: number | null;
+  same_change_class: boolean | null;
+  statement: string;
+}
+
+export interface EvidenceLean {
+  lean: EvidenceLeanValue;
+  basis: 'none' | 'computational' | 'related_substitution';
+  clinical_record: 'not_found' | 'vus' | 'conflicting';
+  statement: string;
+  structural_computational_guess?: StructuralComputationalGuess;
+  closest_known_variant_guess?: ClosestKnownVariantGuess;
+  related_variants: RelatedVariantRow[];
+  omitted_counts?: {
+    same_position?: number;
+    same_domain?: number;
+    spatial_neighbor?: number;
+  };
+}
+
 export interface AnalyzeResponse {
   gene: string;
   variant: string;
@@ -72,4 +118,6 @@ export interface AnalyzeResponse {
   } | null;
 
   reasoning_model?: string | null;
+
+  evidence_lean?: EvidenceLean | null;
 }

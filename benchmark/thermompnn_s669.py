@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -43,36 +44,57 @@ DEFAULT_OUT_DIR = ROOT / "data" / "benchmarks"
 def resolve_sequence_index(seq: str, resn_list: list[str], position: int, wildtype: str) -> int | None:
     """Map a PDB residue number onto ThermoMPNN's sequence index.
 
-    This follows ``ddgBenchDataset`` for the S669 directory: look the residue
-    number up in ``resn_list``, then if the letter disagrees, shift by the
-    number of gap characters in the parsed sequence.
+    ``alt_parse_PDB`` pads missing residues in ``seq`` with ``'-'`` while
+    ``resn_list`` contains only present residue numbers. Walk ``seq`` to locate
+    the ``k``-th non-gap residue corresponding to ``resn_list.index(str(position))``
+    and verify that ``seq[seq_idx] == wildtype`` without shifting onto adjacent
+    residues on mismatch.
     """
     try:
-        index = resn_list.index(str(position))
+        present_target = resn_list.index(str(position))
     except ValueError:
         return None
-    if index < len(seq) and seq[index] == wildtype:
-        return index
-    gaps = seq.count("-")
-    index = index + gaps if gaps else index + 1
-    if index < len(seq) and seq[index] == wildtype:
-        return index
+
+    present_seen = 0
+    for seq_idx, aa in enumerate(seq):
+        if aa == "-":
+            continue
+        if present_seen == present_target:
+            return seq_idx if aa == wildtype else None
+        present_seen += 1
     return None
 
 
-@contextmanager
-def _full_checkpoint_loading():
-    original = torch.load
+class _TorchLoadProxy:
+    """Module-scoped proxy for torch that defaults weights_only=False on load.
 
-    def load(*args, **kwargs):
+    Avoids mutating the process-wide ``torch.load`` attribute, which would
+    affect concurrent model loads on other threads (e.g. vector_engine).
+    """
+
+    def __init__(self, torch_module):
+        self._torch = torch_module
+
+    def load(self, *args, **kwargs):
         kwargs.setdefault("weights_only", False)
-        return original(*args, **kwargs)
+        return self._torch.load(*args, **kwargs)
 
-    torch.load = load
+    def __getattr__(self, name: str):
+        return getattr(self._torch, name)
+
+
+@contextmanager
+def _scoped_transfer_model_torch(transfer_model_module):
+    """Temporarily proxy ``transfer_model.torch`` without touching global ``torch.load``."""
+    original_torch = getattr(transfer_model_module, "torch", None)
+    if original_torch is None:
+        yield
+        return
+    transfer_model_module.torch = _TorchLoadProxy(original_torch)
     try:
         yield
     finally:
-        torch.load = original
+        transfer_model_module.torch = original_torch
 
 
 class _AttrDict(dict):
@@ -98,63 +120,68 @@ class _Mutation:
 
 
 _MODEL_CACHE: dict[Path, Any] = {}
+_THERMOMPNN_LOCK = threading.RLock()
 
 
 @contextmanager
 def _thermompnn_import_path(repo: Path):
     """Temporarily add ThermoMPNN to sys.path only while importing its modules.
 
-    Leaving third_party/ThermoMPNN on sys.path causes its local datasets.py
-    file to shadow the HuggingFace ``datasets`` package and break
+    Serialized by ``_THERMOMPNN_LOCK`` so concurrent callers (e.g.
+    ``load_thermompnn`` and ``score_structure``) cannot remove the path
+    mid-import. Leaving third_party/ThermoMPNN on sys.path causes its local
+    datasets.py file to shadow the HuggingFace ``datasets`` package and break
     ``sentence_transformers`` imports in vector_engine.py.
     """
     repo_str = str(repo.resolve())
-    added = repo_str not in sys.path
-    if added:
-        sys.path.insert(0, repo_str)
-    try:
-        yield
-    finally:
+    with _THERMOMPNN_LOCK:
+        added = repo_str not in sys.path
         if added:
-            try:
-                sys.path.remove(repo_str)
-            except ValueError:
-                pass
+            sys.path.insert(0, repo_str)
+        try:
+            yield
+        finally:
+            if added:
+                try:
+                    sys.path.remove(repo_str)
+                except ValueError:
+                    pass
 
 
 def load_thermompnn(repo: Path):
     """Load the published ThermoMPNN weights on CPU using pure PyTorch."""
     repo = repo.resolve()
-    cached = _MODEL_CACHE.get(repo)
-    if cached is not None:
-        return cached
-    os.environ.setdefault("WANDB_MODE", "disabled")
+    with _THERMOMPNN_LOCK:
+        cached = _MODEL_CACHE.get(repo)
+        if cached is not None:
+            return cached
+        os.environ.setdefault("WANDB_MODE", "disabled")
 
-    with _thermompnn_import_path(repo):
-        from transfer_model import TransferModel
+        with _thermompnn_import_path(repo):
+            import transfer_model as _transfer_model_module
+            from transfer_model import TransferModel
 
-    config = _AttrDict(
-        platform=_AttrDict(thermompnn_dir=str(repo), accel="cpu", cache_dir=str(repo / "cache")),
-        training=_AttrDict(
-            num_workers=0,
-            learn_rate=0.001,
-            epochs=100,
-            lr_schedule=True,
-        ),
-        model=_AttrDict(
-            hidden_dims=[64, 32],
-            subtract_mut=True,
-            num_final_layers=2,
-            freeze_weights=True,
-            load_pretrained=True,
-            lightattn=True,
-            lr_schedule=True,
-        ),
-    )
-    checkpoint_path = repo / "models" / "thermoMPNN_default.pt"
-    if not checkpoint_path.is_file():
-        raise FileNotFoundError(f"ThermoMPNN weights not found at {checkpoint_path}")
-    with _full_checkpoint_loading():
+        config = _AttrDict(
+            platform=_AttrDict(thermompnn_dir=str(repo), accel="cpu", cache_dir=str(repo / "cache")),
+            training=_AttrDict(
+                num_workers=0,
+                learn_rate=0.001,
+                epochs=100,
+                lr_schedule=True,
+            ),
+            model=_AttrDict(
+                hidden_dims=[64, 32],
+                subtract_mut=True,
+                num_final_layers=2,
+                freeze_weights=True,
+                load_pretrained=True,
+                lightattn=True,
+                lr_schedule=True,
+            ),
+        )
+        checkpoint_path = repo / "models" / "thermoMPNN_default.pt"
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"ThermoMPNN weights not found at {checkpoint_path}")
         checkpoint = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
         raw_state = checkpoint.get("state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
         state_dict = {
@@ -162,11 +189,12 @@ def load_thermompnn(repo: Path):
             for key, value in raw_state.items()
             if key.startswith("model.") or not any(k.startswith("model.") for k in raw_state)
         }
-        model = TransferModel(config)
+        with _scoped_transfer_model_torch(_transfer_model_module):
+            model = TransferModel(config)
         model.load_state_dict(state_dict, strict=True)
-    model = model.eval()
-    _MODEL_CACHE[repo] = model
-    return model
+        model = model.eval()
+        _MODEL_CACHE[repo] = model
+        return model
 
 
 def score_monomer_ddg(pdb_path: str | Path, variant: str, chain_id: str | None = None) -> dict[str, Any]:

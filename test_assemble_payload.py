@@ -36,11 +36,10 @@ def test_threshold_filtering():
     assert len(filtered) == 2, "Should have 2 results above 0.7"
     assert low_conf is False, "Should not flag as low confidence"
     
-    # Test: Fail threshold (fallback)
+    # Test: Fail threshold (no below-threshold fallback returned as evidence)
     filtered, low_conf = filter_by_threshold(results, threshold=0.95)
-    assert len(filtered) == 1, "Should fallback to best result"
+    assert len(filtered) == 0, "Should not return below-threshold chunks as evidence"
     assert low_conf is True, "Should flag as low confidence"
-    assert filtered[0]["rerank_score"] == 0.9, "Should return best result"
     
     print("[OK] test_threshold_filtering passed")
 
@@ -55,7 +54,8 @@ def test_deduplication():
         {"chunk": "text5", "pmid": "333", "title": "t3", "rerank_score": 0.7},
     ]
     
-    # Test: Max 2 per PMID
+    # The caller can still request a custom limit when assembling an offline
+    # analysis, even though production payloads use one passage per paper.
     deduped = deduplicate_by_pmid(results, max_per_pmid=2)
     assert len(deduped) == 4, "Should have 4 items (2 from PMID 111, 1 each from 222, 333)"
     
@@ -68,9 +68,22 @@ def test_deduplication():
     assert pmid_222_count == 1, "PMID 222 should have 1"
     assert pmid_333_count == 1, "PMID 333 should have 1"
     
-    # Test: Max 1 per PMID
+    # Production default: one distinct passage per PMID.
     deduped = deduplicate_by_pmid(results, max_per_pmid=1)
     assert len(deduped) == 3, "Should have 3 items (1 from each PMID)"
+
+    # Distinct titled papers with missing PMIDs must NOT collapse under a shared None key.
+    missing_pmid_results = [
+        {"chunk": "textA", "pmid": None, "title": "Paper Alpha", "rerank_score": 0.9},
+        {"chunk": "textB", "pmid": "", "title": "Paper Beta", "rerank_score": 0.85},
+        {"chunk": "textA2", "pmid": None, "title": "  paper   alpha ", "rerank_score": 0.8},
+        {"chunk": "textU1", "pmid": None, "title": "", "rerank_score": 0.75},
+        {"chunk": "textU2", "pmid": None, "title": None, "rerank_score": 0.72},
+    ]
+    deduped_missing = deduplicate_by_pmid(missing_pmid_results, max_per_pmid=1)
+    assert [r["chunk"] for r in deduped_missing] == ["textA", "textB", "textU1", "textU2"]
+    assert deduplicate_by_pmid(missing_pmid_results, max_per_pmid=0) == []
+    assert deduplicate_by_pmid(missing_pmid_results, max_per_pmid=-1) == []
     
     print("[OK] test_deduplication passed")
 
@@ -140,7 +153,8 @@ def test_full_assembly():
     assert payload["query"] == query
     
     # Check evidence
-    assert len(payload["evidence"]) == 3, "Should have 3 items (111x2, 222, 333 below threshold=0.65 fallback)"
+    assert len(payload["evidence"]) == 2, "Should retain one above-threshold passage per PMID"
+    assert [e["pmid"] for e in payload["evidence"]] == ["111", "222"]
     
     # Check sorting (highest score first)
     scores = [e["score"] for e in payload["evidence"]]
@@ -159,7 +173,7 @@ def test_low_confidence_status():
     payload = assemble_payload(query, results, confidence_threshold=0.7)
     
     assert payload["status"] == "LOW_CONFIDENCE", "Should flag low confidence"
-    assert len(payload["evidence"]) == 1, "Should still return best result"
+    assert len(payload["evidence"]) == 0, "Below-threshold chunks must not be returned as evidence"
     
     print("[OK] test_low_confidence_status passed")
 

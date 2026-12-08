@@ -33,15 +33,39 @@ Key responsibilities:
                            (legacy code-path, kept for compatibility)
 """
 
+import hashlib
 import json
 import os
+import re
 from typing import List, Dict, Any, Optional, Tuple
+
+_SAFE_GENE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+_SAFE_VARIANT_RE = re.compile(r"^[A-Za-z0-9._*+-]{1,64}$")
+
+
+def canonical_target_id(gene: str, variant: str) -> str:
+    """Validate (gene, variant) and return a collision-free, filesystem-safe target ID."""
+    g = str(gene or "").strip()
+    v = str(variant or "").strip()
+    if (
+        not _SAFE_GENE_RE.match(g)
+        or not _SAFE_VARIANT_RE.match(v)
+        or ".." in g
+        or ".." in v
+    ):
+        raise ValueError(
+            f"Invalid gene or variant identifier for filesystem path: gene={gene!r}, variant={variant!r}"
+        )
+    pair_hash = hashlib.sha256(json.dumps([g, v]).encode("utf-8")).hexdigest()[:12]
+    return f"{g}_{v}_{pair_hash}"
 
 
 # ── General configuration ──────────────────────────────────────────────────────
+PROJECT_ROOT           = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR               = os.path.join(PROJECT_ROOT, "data")
 CONFIDENCE_THRESHOLD   = 0.7
-MAX_CHUNKS_PER_PMID    = 2
-OUTPUT_PATH            = "data/context_payload.json"
+MAX_CHUNKS_PER_PMID    = 1
+OUTPUT_PATH            = os.path.join(DATA_DIR, "context_payload.json")
 
 # ── Confidence-matrix value constants ─────────────────────────────────────────
 # physics_engine
@@ -141,8 +165,9 @@ def build_confidence_matrix(
     rag_val = rag_status if rag_status in known_rag else CM_RAG_NULL
 
     # ── clinical_context ─────────────────────────────────────────────────────
-    # HIGH   → ClinVar OR AlphaMissense data present AND has pathogenicity info
-    # PARTIAL → one source present but incomplete
+    # HIGH   → Exact-variant ClinVar, exact-variant curated UniProt (LP/P or LB/B),
+    #          OR AlphaMissense data present
+    # PARTIAL → one source present but incomplete (or gene-level coverage only)
     # UNAVAILABLE → no clinical data
     clinical_val = CM_CLINICAL_UNAVAIL
     rich_sources = 0
@@ -154,6 +179,13 @@ def build_confidence_matrix(
             isinstance(clinvar, dict) and clinvar.get("variant_match") is True
         )
         has_clinvar     = has_exact_clinvar
+        uniprot_var     = clinical_context.get("uniprot_variant") or {}
+        has_exact_uniprot = bool(
+            isinstance(uniprot_var, dict)
+            and uniprot_var.get("variant_match") is True
+            and str(uniprot_var.get("scope", "exact_variant")).lower() == "exact_variant"
+            and str(uniprot_var.get("classification") or "").strip().upper() in {"LP/P", "LB/B"}
+        )
         has_alphamiss   = bool(
             clinical_context.get("alphamissense")
             or clinical_context.get("alphamissense_sniper")
@@ -164,8 +196,8 @@ def build_confidence_matrix(
             or clinical_context.get("clingenreg")
         )
 
-        rich_sources = sum([has_clinvar, has_alphamiss])
-        any_source   = sum([has_clinvar, has_alphamiss, has_dbsnp, has_clingen])
+        rich_sources = sum([has_clinvar, has_exact_uniprot, has_alphamiss])
+        any_source   = sum([has_clinvar, has_exact_uniprot, has_alphamiss, has_dbsnp, has_clingen])
 
         has_gene_level = bool(
             isinstance(clinvar, dict) and clinvar.get("scope") == "gene_level"
@@ -441,22 +473,40 @@ def filter_by_threshold(
     if passed:
         return passed, False
 
-    return [results[0]], True   # best fallback, flagged low confidence
+    return [], True   # no chunks met confidence threshold
 
 
 def deduplicate_by_pmid(
     results:     List[Dict[str, Any]],
     max_per_pmid: int = MAX_CHUNKS_PER_PMID,
 ) -> List[Dict[str, Any]]:
-    """Limit chunks per PMID to ensure evidence diversity."""
+    """Keep only the best available chunk per paper for source-diverse evidence.
+
+    Keys by PMID when present, falling back to normalized title when PMID is
+    missing. Records lacking both PMID and title are not collapsed together
+    under a shared ``None`` key.
+    """
+    if max_per_pmid <= 0:
+        return []
+
     counts: Dict[str, int] = {}
     out: List[Dict[str, Any]] = []
     for r in results:
-        pmid = r.get("pmid")
-        counts.setdefault(pmid, 0)
-        if counts[pmid] < max_per_pmid:
+        pmid = str(r.get("pmid") or "").strip()
+        if pmid:
+            key: Optional[str] = f"pmid:{pmid}"
+        else:
+            norm_title = " ".join(str(r.get("title") or "").casefold().split())
+            key = f"title:{norm_title}" if norm_title else None
+
+        if key is None:
             out.append(r)
-            counts[pmid] += 1
+            continue
+
+        counts.setdefault(key, 0)
+        if counts[key] < max_per_pmid:
+            out.append(r)
+            counts[key] += 1
     return out
 
 
@@ -490,6 +540,11 @@ def assemble_payload(
     physics_vector:    Optional[Dict[str, Any]] = None,
     rag_status:        str  = CM_RAG_NULL,
     clinical_context:  Optional[Dict[str, Any]] = None,
+    gene:              Optional[str] = None,
+    variant:           Optional[str] = None,
+    pdb_path:          Optional[str] = None,
+    corpus_chunks:     Optional[List[Dict[str, Any]]] = None,
+    clinvar_same_pos_records: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Orchestrate the assembly of a structured JSON payload.
@@ -578,6 +633,29 @@ def assemble_payload(
             "details": violations,
         }
 
+    # ── Step 6: Deterministic evidence_lean for true blank variants ──────────
+    # Sits beside the existing clinical record and never alters derive_global_status().
+    resolved_gene = gene or (clinical_context.get("gene") if isinstance(clinical_context, dict) else None)
+    resolved_variant = (
+        variant
+        or (clinical_context.get("variant") if isinstance(clinical_context, dict) else None)
+        or (physics_vector.get("variant") if isinstance(physics_vector, dict) else None)
+    )
+    if resolved_gene and resolved_variant and corpus_chunks is not None:
+        from evidence_lean import build_evidence_lean
+
+        payload["evidence_lean"] = build_evidence_lean(
+            gene=str(resolved_gene),
+            variant=str(resolved_variant),
+            clinical_context=clinical_context,
+            physics_vector=physics_vector,
+            corpus_chunks=corpus_chunks,
+            pdb_path=pdb_path,
+            clinvar_same_pos_records=clinvar_same_pos_records,
+        )
+    else:
+        payload["evidence_lean"] = None
+
     return payload
 
 
@@ -586,12 +664,21 @@ def assemble_payload(
 # ──────────────────────────────────────────────────────────────────────────────
 
 def save_payload(payload: Dict[str, Any], output_path: str = OUTPUT_PATH) -> str:
-    """Persist payload to JSON file; returns path written."""
-    output_dir = os.path.dirname(output_path)
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
+    """Persist payload to JSON file atomically; returns path written."""
+    import tempfile
+
+    output_dir = os.path.dirname(output_path) or "."
+    os.makedirs(output_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=output_dir, suffix=".json.tmp")
+    os.close(fd)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
     return output_path
 
 
@@ -603,6 +690,11 @@ def run(
     physics_vector:   Optional[Dict[str, Any]] = None,
     rag_status:       str = CM_RAG_NULL,
     clinical_context: Optional[Dict[str, Any]] = None,
+    gene:             Optional[str] = None,
+    variant:          Optional[str] = None,
+    pdb_path:         Optional[str] = None,
+    corpus_chunks:    Optional[List[Dict[str, Any]]] = None,
+    clinvar_same_pos_records: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Complete pipeline: assemble, print summary, and save payload.
@@ -625,6 +717,11 @@ def run(
         physics_vector=physics_vector,
         rag_status=rag_status,
         clinical_context=clinical_context,
+        gene=gene,
+        variant=variant,
+        pdb_path=pdb_path,
+        corpus_chunks=corpus_chunks,
+        clinvar_same_pos_records=clinvar_same_pos_records,
     )
 
     final_path = output_path or OUTPUT_PATH

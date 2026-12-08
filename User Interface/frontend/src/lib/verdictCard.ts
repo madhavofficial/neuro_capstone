@@ -34,7 +34,7 @@ export function resolveVerdictHero(data: AnalyzeResponse): VerdictHeroModel {
   const context = data.context_data as Record<string, any> | null | undefined;
   const physics = data.physics_data as Record<string, any> | null | undefined;
   const clinvar = context?.clinvar as Record<string, any> | null | undefined;
-  const alphaMissense = context?.alphamissense_sniper as Record<string, any> | null | undefined;
+  const alphaMissense = (context?.alphamissense_sniper ?? context?.alphamissense) as Record<string, any> | null | undefined;
   const structured = data.structured_reasoning;
 
   const rawClinvarSig =
@@ -66,14 +66,26 @@ export function resolveVerdictHero(data: AnalyzeResponse): VerdictHeroModel {
     String(clinvar?.scope || '').toLowerCase() === 'gene_level' ||
     clinvarSig.startsWith('gene has ');
 
-  const hasClinvarPathogenic = !isGeneLevelClinvar && clinvarSig.includes('pathogenic');
-  const hasClinvarBenign = !isGeneLevelClinvar && !hasClinvarPathogenic && clinvarSig.includes('benign');
+  const isClinvarConflictingOrUncertain =
+    clinvarSig.includes('conflicting') || clinvarSig.includes('uncertain');
+  const hasClinvarPathogenic =
+    !isGeneLevelClinvar && !isClinvarConflictingOrUncertain && clinvarSig.includes('pathogenic');
+  const hasClinvarBenign =
+    !isGeneLevelClinvar && !isClinvarConflictingOrUncertain && !hasClinvarPathogenic && clinvarSig.includes('benign');
   const hasClinvarClassification = hasClinvarPathogenic || hasClinvarBenign;
   const clinvarClinicalRecord = rawClinvarSig || null;
 
+  const customBadgeUpper = customBadge.toUpperCase();
+  const customBadgeUncertain =
+    customBadgeUpper.includes('CONFLICTING') ||
+    customBadgeUpper.includes('UNCERTAIN') ||
+    /\bVUS\b/.test(customBadgeUpper);
+  const customBadgePathogenic = !customBadgeUncertain && customBadgeUpper.includes('PATHOGENIC');
+  const customBadgeBenign = !customBadgeUncertain && !customBadgePathogenic && customBadgeUpper.includes('BENIGN');
+
   const hasPathogenicCall =
     statusStr.includes('PATHOGENIC') ||
-    Boolean(customBadge && customBadge.toUpperCase().includes('PATHOGENIC')) ||
+    customBadgePathogenic ||
     hasClinvarPathogenic;
 
   // Any call without retrieved papers must be labeled a hypothesis,
@@ -114,15 +126,15 @@ export function resolveVerdictHero(data: AnalyzeResponse): VerdictHeroModel {
       }
       verdictDescription = CLINVAR_LITERATURE_GAP_HYPOTHESIS_DESCRIPTION;
     } else if (
-      customBadge.toUpperCase().includes('PATHOGENIC') ||
+      customBadgePathogenic ||
       statusStr.includes('PREDICTED_PATHOGENIC')
     ) {
       verdictType = 'PATHOGENIC';
       verdictTitle = 'HYPOTHESIS: PATHOGENIC';
       verdictDescription = STRUCTURE_ONLY_HYPOTHESIS_DESCRIPTION;
     } else if (
-      customBadge.toUpperCase().includes('BENIGN') ||
-      (alphaVerdict.includes('benign') && Number.isFinite(alphaScore) && alphaScore < 0.50)
+      customBadgeBenign ||
+      (alphaVerdict.includes('benign') && Number.isFinite(alphaScore) && alphaScore < 0.34)
     ) {
       verdictType = 'BENIGN';
       verdictTitle = 'HYPOTHESIS: BENIGN';
@@ -133,10 +145,10 @@ export function resolveVerdictHero(data: AnalyzeResponse): VerdictHeroModel {
       verdictDescription = STRUCTURE_ONLY_HYPOTHESIS_DESCRIPTION;
     }
   } else if (customBadge) {
-    if (customBadge.toUpperCase().includes('PATHOGENIC')) {
+    if (customBadgePathogenic) {
       verdictType = 'PATHOGENIC';
       verdictTitle = customBadge;
-    } else if (customBadge.toUpperCase().includes('BENIGN')) {
+    } else if (customBadgeBenign) {
       verdictType = 'BENIGN';
       verdictTitle = customBadge;
     } else {
@@ -150,7 +162,7 @@ export function resolveVerdictHero(data: AnalyzeResponse): VerdictHeroModel {
     verdictDescription = structured?.executive_bottom_line || PATHOGENIC_MULTIMODAL_DESCRIPTION;
   } else if (
     hasClinvarBenign ||
-    (alphaVerdict.includes('benign') && Number.isFinite(alphaScore) && alphaScore < 0.50)
+    (alphaVerdict.includes('benign') && Number.isFinite(alphaScore) && alphaScore < 0.34)
   ) {
     verdictType = 'BENIGN';
     verdictTitle = 'BENIGN / LIKELY BENIGN';

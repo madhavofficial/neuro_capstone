@@ -26,6 +26,8 @@ import logging
 from typing import Any, Dict, List, Optional, Set
 import httpx
 
+from assemble_payload import STRUCTURAL_DISCOVERY_VUS_DIRECTIVE
+
 logger = logging.getLogger(__name__)
 
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -106,8 +108,9 @@ def clean_and_parse_json(raw_text: str) -> Optional[Dict[str, Any]]:
     if not isinstance(raw_text, str):
         return None
         
-    # 1. Strip think / internal chain-of-thought blocks
-    text = re.sub(r'<think>.*?</think>', '', raw_text, flags=re.DOTALL).strip()
+    # 1. Strip think / internal chain-of-thought blocks (closed and unclosed)
+    text = re.sub(r'<think>.*?</think>', '', raw_text, flags=re.DOTALL)
+    text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL).strip()
     
     # 2. Strip markdown code fences
     if text.startswith("```json"):
@@ -120,7 +123,9 @@ def clean_and_parse_json(raw_text: str) -> Optional[Dict[str, Any]]:
 
     # 3. Direct parse
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
     except Exception:
         pass
 
@@ -129,7 +134,9 @@ def clean_and_parse_json(raw_text: str) -> Optional[Dict[str, Any]]:
     if match:
         candidate = match.group(1).strip()
         try:
-            return json.loads(candidate)
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
         except Exception:
             pass
 
@@ -139,22 +146,55 @@ def clean_and_parse_json(raw_text: str) -> Optional[Dict[str, Any]]:
 def sanitize_narrative_pmids(text: str, valid_pmids: Set[str]) -> str:
     """
     Sanitize PMIDs embedded in free-text narrative.
-    Removes or flags citations to PMIDs not in the retrieved evidence set.
+    Removes citations to PMIDs not in the retrieved evidence set (case-insensitive,
+    including multi-PMID brackets and PubMed URLs).
     """
     if not text or not isinstance(text, str):
         return ""
 
-    # Match patterns like [PMID: 123456], [PMID 123456], PMID: 123456, PMID 123456
-    def _replace_pmid(match: re.Match) -> str:
-        full_match = match.group(0)
+    # 1. Bracketed single or multi-PMID citations: [PMID: 123456], [PMIDs: 11111111, 22222222]
+    def _replace_bracketed(match: re.Match) -> str:
+        ids = re.findall(r"\b(\d{4,10})\b", match.group(1))
+        kept = [pid for pid in ids if pid in valid_pmids]
+        if not kept:
+            return ""
+        return " ".join(f"[PMID: {pid}]" for pid in kept)
+
+    sanitized = re.sub(
+        r"\[\s*PMIDs?:?\s*([^\]]+)\]",
+        _replace_bracketed,
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # 2. Bare PMID mentions: PMID: 123456, pmid 123456
+    def _replace_bare(match: re.Match) -> str:
         pmid_digits = match.group(1)
         if pmid_digits in valid_pmids:
             return f"[PMID: {pmid_digits}]"
-        # If PMID was not in retrieved evidence, remove the ungrounded citation tag
         return ""
 
-    pattern = r"\[?\bPMID:?\s*(\d{4,10})\b\]?"
-    sanitized = re.sub(pattern, _replace_pmid, text)
+    sanitized = re.sub(
+        r"(?<!\[)\bPMIDs?:?\s*(\d{4,10})\b(?!\])",
+        _replace_bare,
+        sanitized,
+        flags=re.IGNORECASE,
+    )
+
+    # 3. PubMed URLs pointing to unretrieved PMIDs
+    def _replace_url(match: re.Match) -> str:
+        pmid_digits = match.group(1)
+        if pmid_digits in valid_pmids:
+            return match.group(0)
+        return ""
+
+    sanitized = re.sub(
+        r"https?://pubmed\.ncbi\.nlm\.nih\.gov/(\d{4,10})/?",
+        _replace_url,
+        sanitized,
+        flags=re.IGNORECASE,
+    )
+
     # Clean up double spaces or dangling punctuation from removed citations
     sanitized = re.sub(r"\s{2,}", " ", sanitized)
     sanitized = re.sub(r"\s+([.,;:!?])", r"\1", sanitized)
@@ -168,14 +208,19 @@ def validate_and_sanitize_reasoning(
 ) -> tuple[str, Dict[str, Any]]:
     """
     Strict server-side validation and sanitization of LLM output.
-    Validates all cited PMIDs in unstructured narrative, cited_pmids array,
-    and experimental highlights against retrieved evidence.
+    Validates all cited PMIDs in unstructured narrative, structured text fields,
+    cited_pmids array, and experimental highlights against retrieved evidence.
     """
-    valid_pmids: Set[str] = {
-        str(item.get("pmid")).strip()
-        for item in evidence
-        if item.get("pmid") and str(item.get("pmid")).strip().isdigit()
-    }
+    valid_pmids: Set[str] = set()
+    for item in evidence:
+        if not isinstance(item, dict):
+            continue
+        raw_pmid = item.get("pmid", item.get("PMID"))
+        if raw_pmid is None:
+            continue
+        m = re.search(r"\b(\d{4,10})\b", str(raw_pmid).strip())
+        if m:
+            valid_pmids.add(m.group(1))
 
     # 1. Sanitize free-text narrative
     sanitized_narrative = sanitize_narrative_pmids(unstructured_verdict, valid_pmids)
@@ -184,12 +229,24 @@ def validate_and_sanitize_reasoning(
     if not isinstance(structured_data, dict):
         structured_data = {}
 
+    if isinstance(structured_data.get("executive_bottom_line"), str):
+        structured_data["executive_bottom_line"] = sanitize_narrative_pmids(
+            structured_data["executive_bottom_line"], valid_pmids
+        )
+
+    mech = structured_data.get("molecular_mechanism")
+    if isinstance(mech, dict):
+        for field in ("key_disruption", "biophysical_rationale", "affected_motif"):
+            if isinstance(mech.get(field), str):
+                mech[field] = sanitize_narrative_pmids(mech[field], valid_pmids)
+
     raw_cited = structured_data.get("cited_pmids", [])
     if isinstance(raw_cited, list):
-        sanitized_cited = [
-            str(p).strip() for p in raw_cited
-            if str(p).strip() in valid_pmids
-        ]
+        sanitized_cited = []
+        for p in raw_cited:
+            m = re.search(r"\b(\d{4,10})\b", str(p).strip())
+            if m and m.group(1) in valid_pmids and m.group(1) not in sanitized_cited:
+                sanitized_cited.append(m.group(1))
     else:
         sanitized_cited = []
     structured_data["cited_pmids"] = sanitized_cited
@@ -200,23 +257,27 @@ def validate_and_sanitize_reasoning(
     if isinstance(raw_highlights, list):
         for h in raw_highlights:
             if isinstance(h, dict):
-                h_pmid = str(h.get("pmid", "")).strip() if h.get("pmid") else None
-                if h_pmid and h_pmid in valid_pmids:
-                    sanitized_highlights.append({
-                        "system": h.get("system", "Experimental Model"),
-                        "finding": h.get("finding", "Biomedical finding"),
-                        "pmid": h_pmid,
-                    })
-                else:
-                    # Keep highlight but remove unsupported PMID
-                    sanitized_highlights.append({
-                        "system": h.get("system", "Experimental Model"),
-                        "finding": h.get("finding", "Biomedical finding"),
-                        "pmid": None,
-                    })
+                raw_h_pmid = str(h.get("pmid", "")).strip() if h.get("pmid") else ""
+                m = re.search(r"\b(\d{4,10})\b", raw_h_pmid)
+                h_pmid = m.group(1) if m else None
+                clean_system = sanitize_narrative_pmids(
+                    str(h.get("system", "Experimental Model")), valid_pmids
+                )
+                clean_finding = sanitize_narrative_pmids(
+                    str(h.get("finding", "Biomedical finding")), valid_pmids
+                )
+                sanitized_highlights.append({
+                    "system": clean_system or "Experimental Model",
+                    "finding": clean_finding or "Biomedical finding",
+                    "pmid": h_pmid if (h_pmid and h_pmid in valid_pmids) else None,
+                })
     structured_data["experimental_highlights"] = sanitized_highlights
 
     return sanitized_narrative, structured_data
+
+
+def _safe_dict(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def construct_reasoning_prompt(
@@ -226,29 +287,73 @@ def construct_reasoning_prompt(
     context_data: Optional[Dict[str, Any]],
     evidence: List[Dict[str, Any]],
     status: Optional[str] = None,
+    llm_directive: Optional[str] = None,
+    evidence_lean: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Construct a rigorous, grounded clinical reasoning prompt."""
-    deltas = physics_data.get("deltas", {}) if isinstance(physics_data, dict) else {}
-    struct_ctx = physics_data.get("structural_context_wt", {}) if isinstance(physics_data, dict) else {}
+    physics_dict = _safe_dict(physics_data)
+    deltas = _safe_dict(physics_dict.get("deltas"))
+    struct_ctx = _safe_dict(physics_dict.get("structural_context_wt"))
     dv = deltas.get("delta_volume", "Unavailable")
     dq = deltas.get("delta_charge", "Unavailable")
     dh = deltas.get("delta_hydrophobicity", "Unavailable")
     sasa = struct_ctx.get("sasa", "Unavailable")
     exposure = struct_ctx.get("exposure", "Unavailable")
     sec_struct = struct_ctx.get("secondary_structure", "Unavailable")
-    plddt = struct_ctx.get("plddt", "Unavailable")
-
-    clinvar = context_data.get("clinvar", {}) if isinstance(context_data, dict) else {}
-    clin_sig = clinvar.get("clinical_significance", "Not found in ClinVar")
-    conditions = clinvar.get("conditions", [])
-    if isinstance(conditions, list):
-        conditions_str = ", ".join(conditions) if conditions else "None specified in ClinVar"
+    plddt = struct_ctx.get("plddt_confidence", struct_ctx.get("plddt", "Unavailable"))
+    raw_ddg = physics_dict.get("monomer_ddg")
+    if isinstance(raw_ddg, (int, float)) and not isinstance(raw_ddg, bool):
+        ddg_str = (
+            f"{raw_ddg:+.2f} kcal/mol "
+            "(positive is destabilising, >= +1.00 severe; <= -1.00 is stabilising)"
+        )
     else:
-        conditions_str = str(conditions)
+        ddg_str = "Unavailable"
 
-    am = context_data.get("alphamissense_sniper", {}) if isinstance(context_data, dict) else {}
+    context_dict = _safe_dict(context_data)
+    clinvar = _safe_dict(context_dict.get("clinvar"))
+    is_exact_clinvar = bool(
+        clinvar.get("variant_match") is True
+        or str(clinvar.get("scope", "")).lower() == "exact_variant"
+    )
+    if is_exact_clinvar and clinvar.get("clinical_significance"):
+        clin_sig = clinvar.get("clinical_significance")
+        conditions = clinvar.get("conditions", [])
+        if isinstance(conditions, list):
+            conditions_str = ", ".join(str(c) for c in conditions if c) or "None specified in ClinVar"
+        else:
+            conditions_str = str(conditions)
+    elif clinvar.get("clinical_significance"):
+        clin_sig = "No exact variant record in ClinVar (gene-level data only — do not treat as variant classification)"
+        conditions_str = "None specified for this exact variant in ClinVar"
+    else:
+        clin_sig = "Not found in ClinVar"
+        conditions_str = "None specified in ClinVar"
+
+    am = _safe_dict(context_dict.get("alphamissense_sniper") or context_dict.get("alphamissense"))
     am_score = am.get("score", "Unavailable")
-    am_class = am.get("class", "Unavailable")
+    am_class = am.get("verdict") or am.get("class") or "Unavailable"
+
+    uniprot_var = _safe_dict(context_dict.get("uniprot_variant"))
+    is_exact_uniprot = bool(
+        uniprot_var.get("variant_match") is True
+        and str(uniprot_var.get("scope", "exact_variant")).lower() == "exact_variant"
+        and uniprot_var.get("classification")
+    )
+    if is_exact_uniprot:
+        u_fid = uniprot_var.get("feature_id") or "UniProt"
+        u_cls = uniprot_var.get("classification")
+        u_sig = uniprot_var.get("clinical_significance") or u_cls
+        u_diseases = uniprot_var.get("diseases") or []
+        u_diseases_str = ", ".join(str(d) for d in u_diseases if d) or "None specified"
+        u_pmids = [str(p) for p in (uniprot_var.get("pmids") or []) if p]
+        u_pmids_str = ", ".join(u_pmids) if u_pmids else "None linked"
+        uniprot_line = (
+            f"\n- UniProt Curated Exact-Variant Record ({u_fid}): {u_cls} ({u_sig}); "
+            f"Associated Disease(s): {u_diseases_str}; Linked Primary PMIDs: {u_pmids_str}"
+        )
+    else:
+        uniprot_line = ""
 
     evidence_blocks = []
     for i, item in enumerate(evidence[:5], 1):
@@ -263,6 +368,43 @@ def construct_reasoning_prompt(
         )
     evidence_str = "\n\n".join(evidence_blocks) if evidence_blocks else "No literature evidence retrieved."
 
+    resolved_directive = (llm_directive or "").strip()
+    if not resolved_directive and status == "STRUCTURAL_DISCOVERY_VUS":
+        resolved_directive = STRUCTURAL_DISCOVERY_VUS_DIRECTIVE
+
+    status_note = ""
+    if status:
+        status_note = f"\n- Pipeline Confidence Gate Status: {status}"
+    if resolved_directive:
+        status_note += f"\n\n{resolved_directive}"
+    elif status == "PREDICTED_PATHOGENIC_VUS" or not evidence_blocks:
+        status_note += (
+            "\n- Epistemic Guardrail: No peer-reviewed literature was retrieved for this variant. "
+            "Frame any structural/computational lean as a hypothesis, not a literature-confirmed diagnosis."
+        )
+
+    evidence_lean_block = ""
+    if isinstance(evidence_lean, dict):
+        # Pass only the two user-facing guesses, clinical_record, and related_variants;
+        # omit legacy top-level lean/basis/statement so the model does not narrate a third lean.
+        prompt_lean_view = {
+            "clinical_record": evidence_lean.get("clinical_record"),
+            "structural_computational_guess": evidence_lean.get("structural_computational_guess"),
+            "closest_known_variant_guess": evidence_lean.get("closest_known_variant_guess"),
+            "related_variants": evidence_lean.get("related_variants", []),
+        }
+        lean_json = json.dumps(prompt_lean_view, indent=2, ensure_ascii=False)
+        evidence_lean_block = (
+            "\n\n=== 4. DETERMINISTIC COMPUTATIONAL HYPOTHESES (READ-ONLY — DO NOT MODIFY) ===\n"
+            f"{lean_json}\n"
+            "Rules for Section 4:\n"
+            "- Follow `structural_computational_guess` and `closest_known_variant_guess` in your narrative without contradicting them.\n"
+            "- The `related_variants` list is display context only and does not change either guess.\n"
+            "- Do NOT override either guess, do NOT invent any related variant not listed above, "
+            "and do NOT cite any PMID that was not retrieved for the queried variant in Section 3.\n"
+            "- Keep the clinical classification of the queried variant as VUS / not found."
+        )
+
     prompt = f"""You are a senior clinical bioinformatician and structural biologist specializing in neurodegenerative diseases.
 Analyze the following multi-modal evidence for the missense variant {gene} {variant}.
 
@@ -273,14 +415,15 @@ Analyze the following multi-modal evidence for the missense variant {gene} {vari
 - Solvent Accessible Surface Area (SASA): {sasa} Å² ({exposure})
 - Secondary Structure Context: {sec_struct}
 - AlphaFold Confidence (pLDDT): {plddt}
+- ThermoMPNN Monomer Folding ΔΔG: {ddg_str}
 
 === 2. CLINICAL BENCHMARK CONTEXT (Phase 7) ===
 - ClinVar Clinical Significance: {clin_sig}
 - Associated Phenotypes / Diseases: {conditions_str}
-- AlphaMissense Pathogenicity: Score {am_score} ({am_class})
+- AlphaMissense Pathogenicity: Score {am_score} ({am_class}){uniprot_line}{status_note}
 
 === 3. RERANKED PEER-REVIEWED LITERATURE (Phase 6 Dual-RAG) ===
-{evidence_str}
+{evidence_str}{evidence_lean_block}
 
 === INSTRUCTIONS ===
 Generate a dual-output clinical synthesis strictly adhering to the JSON schema below.
@@ -296,7 +439,7 @@ JSON Schema:
     "executive_bottom_line": "One punchy sentence summarizing the definitive structural and clinical impact of this variant based only on available data.",
     "molecular_mechanism": {{
       "key_disruption": "Short title (e.g. Steric Bulk & Helical Destabilization, or Data Unavailable)",
-      "biophysical_rationale": "Clear explanation of how ΔV, ΔH, ΔQ, or SASA affect protein folding, or state if unavailable.",
+      "biophysical_rationale": "Clear explanation of how ΔV, ΔH, ΔQ, SASA, or ThermoMPNN ΔΔG affect protein folding, or state if unavailable.",
       "affected_motif": "Specific structural region or domain affected, or Unavailable"
     }},
     "clinical_phenotypes": [
@@ -323,6 +466,8 @@ def generate_reasoning(
     context_data: Optional[Dict[str, Any]] = None,
     evidence: Optional[List[Dict[str, Any]]] = None,
     status: Optional[str] = None,
+    llm_directive: Optional[str] = None,
+    evidence_lean: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Execute Phase 8 LLM Reasoning via OpenRouter with API key pool rotation and multi-model cascading.
@@ -333,9 +478,15 @@ def generate_reasoning(
 
     if not api_keys:
         logger.warning("No OpenRouter API keys found. Using local deterministic reasoning engine.")
-        return _fallback_reasoning(gene, variant, physics_data, context_data, evidence, status, "Local Deterministic Synthesis (No API Keys)")
+        res = _fallback_reasoning(gene, variant, physics_data, context_data, evidence, status, "Local Deterministic Synthesis (No API Keys)")
+        res["evidence_lean"] = evidence_lean
+        return res
 
-    prompt = construct_reasoning_prompt(gene, variant, physics_data, context_data, evidence, status)
+    prompt = construct_reasoning_prompt(
+        gene, variant, physics_data, context_data, evidence, status,
+        llm_directive=llm_directive,
+        evidence_lean=evidence_lean,
+    )
     
     preferred = get_preferred_model()
     models_to_try = [preferred] + [m for m in DEFAULT_MODELS_CASCADE if m != preferred]
@@ -384,11 +535,16 @@ def generate_reasoning(
                             sanitized_narrative, sanitized_structured = validate_and_sanitize_reasoning(
                                 unstructured, structured, evidence
                             )
+                            # Strip any model-emitted lean keys; always keep deterministic evidence_lean
+                            if isinstance(sanitized_structured, dict):
+                                sanitized_structured.pop("lean", None)
+                                sanitized_structured.pop("evidence_lean", None)
 
                             logger.info(f"OpenRouter reasoning successfully generated via [{model_id}] with Key #{key_idx}.")
                             return {
                                 "unstructured_verdict": sanitized_narrative,
                                 "structured_data": sanitized_structured,
+                                "evidence_lean": evidence_lean,
                                 "model_used": model_id,
                                 "source": f"OpenRouter ({model_id} via Key #{key_idx})",
                             }
@@ -407,7 +563,9 @@ def generate_reasoning(
         logger.warning(f"All {len(api_keys)} API key(s) exhausted on [{model_id}]. Cascading to next model tier...")
 
     logger.warning("All models and API keys exhausted. Utilizing local deterministic reasoning engine.")
-    return _fallback_reasoning(gene, variant, physics_data, context_data, evidence, status, "Local Deterministic Synthesis (All Keys & Models Exhausted)")
+    res = _fallback_reasoning(gene, variant, physics_data, context_data, evidence, status, "Local Deterministic Synthesis (All Keys & Models Exhausted)")
+    res["evidence_lean"] = evidence_lean
+    return res
 
 
 def _fallback_reasoning(
@@ -427,40 +585,69 @@ def _fallback_reasoning(
     - Defaults to VUS / INSUFFICIENT_EVIDENCE when evidence is absent.
     """
     evidence = evidence or []
-    has_physics = isinstance(physics_data, dict) and bool(physics_data.get("deltas"))
-    deltas = physics_data.get("deltas", {}) if has_physics else {}
-    struct_ctx = physics_data.get("structural_context_wt", {}) if has_physics else {}
+    physics_dict = _safe_dict(physics_data)
+    deltas = _safe_dict(physics_dict.get("deltas"))
+    has_physics = bool(deltas)
+    struct_ctx = _safe_dict(physics_dict.get("structural_context_wt")) if has_physics else {}
+    raw_ddg = physics_dict.get("monomer_ddg")
+    has_ddg = isinstance(raw_ddg, (int, float)) and not isinstance(raw_ddg, bool)
 
-    has_context = isinstance(context_data, dict) and bool(context_data)
-    clinvar = context_data.get("clinvar", {}) if has_context else {}
-    am = context_data.get("alphamissense_sniper", {}) if has_context else {}
+    context_dict = _safe_dict(context_data)
+    clinvar = _safe_dict(context_dict.get("clinvar"))
+    uniprot_var = _safe_dict(context_dict.get("uniprot_variant"))
+    am = _safe_dict(context_dict.get("alphamissense_sniper") or context_dict.get("alphamissense"))
 
     # Exact ClinVar matching check
     is_exact_clinvar = bool(
         clinvar.get("variant_match") is True
-        or clinvar.get("scope") == "exact_variant"
+        or str(clinvar.get("scope", "")).lower() == "exact_variant"
     )
     raw_clin_sig = clinvar.get("clinical_significance") if is_exact_clinvar else None
+
+    # Exact UniProt curated variant check (never conflate gene-level descriptions)
+    is_exact_uniprot = bool(
+        uniprot_var.get("variant_match") is True
+        and str(uniprot_var.get("scope", "exact_variant")).lower() == "exact_variant"
+    )
+    uniprot_cls = str(uniprot_var.get("classification") or "").strip().upper() if is_exact_uniprot else ""
+    uniprot_sig = uniprot_var.get("clinical_significance") if is_exact_uniprot else None
+    uniprot_fid = str(uniprot_var.get("feature_id") or "UniProt").strip()
+    uniprot_diseases = (
+        [str(d).strip() for d in (uniprot_var.get("diseases") or []) if str(d).strip()]
+        if is_exact_uniprot
+        else []
+    )
     
     conditions = clinvar.get("conditions", []) if (is_exact_clinvar and isinstance(clinvar.get("conditions"), list)) else []
-    conditions_str = ", ".join(conditions) if conditions else "No disease associations cataloged"
+    if not conditions and uniprot_diseases:
+        conditions = uniprot_diseases
+    conditions_str = ", ".join(str(c) for c in conditions if c) or "No disease associations cataloged"
 
     am_score = am.get("score")
-    am_class = am.get("class")
+    am_class = am.get("verdict") or am.get("class")
 
     # Determine grounded verdict badge
     if raw_clin_sig:
-        sig_lower = raw_clin_sig.lower()
-        if "pathogenic" in sig_lower:
+        sig_lower = str(raw_clin_sig).lower()
+        if "conflicting" in sig_lower or "uncertain" in sig_lower:
+            verdict_badge = "VUS"
+            conf_assessment = "Uncertain (ClinVar Conflicting / VUS)"
+        elif "pathogenic" in sig_lower:
             verdict_badge = "CLINVAR_PATHOGENIC"
             conf_assessment = "High (ClinVar Exact Match)"
         elif "benign" in sig_lower:
             verdict_badge = "CLINVAR_BENIGN"
             conf_assessment = "High (ClinVar Exact Match)"
         else:
-            verdict_badge = f"CLINVAR_{raw_clin_sig.upper().replace(' ', '_')}"
+            verdict_badge = f"CLINVAR_{str(raw_clin_sig).upper().replace(' ', '_')}"
             conf_assessment = "Moderate (ClinVar Classification)"
-    elif am_class and am_class.lower() == "pathogenic":
+    elif uniprot_cls == "LP/P":
+        verdict_badge = "UNIPROT_PATHOGENIC"
+        conf_assessment = f"High (UniProt Curated Exact Match: {uniprot_fid})"
+    elif uniprot_cls == "LB/B":
+        verdict_badge = "UNIPROT_BENIGN"
+        conf_assessment = f"High (UniProt Curated Exact Match: {uniprot_fid})"
+    elif am_class and str(am_class).lower() == "pathogenic":
         verdict_badge = "ALPHAMISSENSE_PATHOGENIC"
         conf_assessment = "Moderate (AlphaMissense Prediction)"
     else:
@@ -474,6 +661,7 @@ def _fallback_reasoning(
     sasa = str(struct_ctx.get("sasa", "Unavailable"))
     exposure = str(struct_ctx.get("exposure", "Unavailable"))
     sec_struct = str(struct_ctx.get("secondary_structure", "Unavailable"))
+    ddg_clause = f" ThermoMPNN monomer ΔΔG is {raw_ddg:+.2f} kcal/mol." if has_ddg else ""
 
     # Valid retrieved PMIDs
     valid_pmids = [
@@ -490,19 +678,23 @@ def _fallback_reasoning(
         narrative_paragraphs.append(
             f"Clinical evidence for {gene} {variant} from NCBI ClinVar classifies the variant as {raw_clin_sig} ({conditions_str})."
         )
+    elif uniprot_cls in {"LP/P", "LB/B"}:
+        narrative_paragraphs.append(
+            f"Curated UniProt exact-variant annotation ({uniprot_fid}) for {gene} {variant} classifies the variant as {uniprot_cls} ({uniprot_sig}; {conditions_str})."
+        )
     elif am_score is not None:
         narrative_paragraphs.append(
             f"Clinical database records are absent in ClinVar for {gene} {variant}. AlphaMissense computational analysis yields a pathogenicity score of {am_score} ({am_class})."
         )
     else:
         narrative_paragraphs.append(
-            f"Clinical database annotations and computational pathogenicity scores are currently unavailable for {gene} {variant} in ClinVar, LOVD, and AlphaMissense."
+            f"Clinical database annotations and computational pathogenicity scores are currently unavailable for {gene} {variant} in ClinVar, UniProt, LOVD, and AlphaMissense."
         )
 
     if has_physics:
         narrative_paragraphs.append(
             f"Structural biophysical profiling indicates a volume delta ΔV = {dv} Å³, charge shift ΔQ = {dq}, "
-            f"and hydrophobicity shift ΔH = {dh} within a {sec_struct} context (SASA = {sasa} Å², {exposure})."
+            f"and hydrophobicity shift ΔH = {dh} within a {sec_struct} context (SASA = {sasa} Å², {exposure}).{ddg_clause}"
         )
     else:
         narrative_paragraphs.append(
@@ -524,6 +716,8 @@ def _fallback_reasoning(
     # Executive bottom line
     if raw_clin_sig:
         bottom_line = f"{gene} {variant} is classified as {raw_clin_sig} in ClinVar ({conditions_str})."
+    elif uniprot_cls in {"LP/P", "LB/B"}:
+        bottom_line = f"{gene} {variant} is classified as {uniprot_cls} in UniProt ({uniprot_fid}; {conditions_str})."
     elif has_physics:
         bottom_line = f"{gene} {variant} exhibits a {dv} Å³ volume shift; clinical classifications remain uncharacterized."
     else:

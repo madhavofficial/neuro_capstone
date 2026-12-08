@@ -28,17 +28,14 @@ env/
 */.ipynb_checkpoints/*
 
 # Data and Artifacts
-# Ignore generated data by default, but keep benchmark artifacts intentionally tracked.
+# Pipeline outputs and benchmark result dumps stay local; mention how to regenerate in docs.
 data/*
 !data/**/.gitkeep
-!data/benchmarks/
-!data/benchmarks/*.csv
-!data/benchmarks/*.json
-!data/benchmarks/*.jsonl
-!data/benchmarks/*.md
 
-data/benchmarks/runs/
-data/benchmarks/runs/**
+# UI copies of pipeline outputs (regenerated locally; not source)
+User Interface/backend/data/
+User Interface/data/
+User Interface/analyze-response.json
 
 # Upstream ThermoMPNN checkout (weights and code). See benchmark/thermompnn_s669.py.
 third_party/
@@ -54,6 +51,9 @@ third_party/
 
 # Browser automation/session artifacts
 .playwright-mcp/
+
+# Local license acknowledgement / attribution caches
+.licenses/
 
 # Local environment secrets
 .env
@@ -110,7 +110,6 @@ IMPLEMENTATION_SUMMARY.md
 Neuro_Capstone_Project_Overview.md
 compiled_walkthrough_style.css
 pdf_style.css
-data/benchmarks/archive_before_rerun/
 
 # Frontend dependencies and generated files
 User Interface/frontend/node_modules/

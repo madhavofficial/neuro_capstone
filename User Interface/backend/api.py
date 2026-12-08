@@ -128,12 +128,29 @@ class AnalyzeResponse(BaseModel):
     structured_reasoning: Optional[Dict[str, Any]] = None
     reasoning_model: Optional[str] = None
 
+    # Deterministic computational hypothesis for true blank variants (separate from clinical verdict)
+    evidence_lean: Optional[Dict[str, Any]] = None
+
     warnings: Optional[Dict[str, str]] = None
 
 
 # ============================================================================
 # HELPERS
 # ============================================================================
+
+def _resolve_artifact_path(path: Optional[str]) -> Optional[str]:
+    """Resolve an artifact path, preferring PROJECT_ROOT for relative paths."""
+    if not path:
+        return None
+    if os.path.isabs(path):
+        return path if os.path.isfile(path) else None
+    candidate = os.path.join(PROJECT_ROOT, path)
+    if os.path.isfile(candidate):
+        return candidate
+    if os.path.isfile(path):
+        return os.path.abspath(path)
+    return None
+
 
 def extract_evidence_from_payload(
     payload: Any,
@@ -361,6 +378,27 @@ def build_evidence_synthesis(
                     + "."
                 )
 
+    uniprot_var = context.get("uniprot_variant")
+
+    if (
+        isinstance(uniprot_var, dict)
+        and uniprot_var.get("variant_match") is True
+        and uniprot_var.get("classification")
+    ):
+        u_fid = uniprot_var.get("feature_id") or "UniProt"
+        u_cls = uniprot_var.get("classification")
+        u_diseases = [
+            str(d).strip()
+            for d in (uniprot_var.get("diseases") or [])
+            if str(d).strip()
+        ]
+        disease_clause = (
+            f" associated with {', '.join(u_diseases[:3])}" if u_diseases else ""
+        )
+        clinical_parts.append(
+            f"UniProt curated variant record ({u_fid}) classifies this variant as {u_cls}{disease_clause}."
+        )
+
     alphamissense = context.get(
         "alphamissense_sniper"
     )
@@ -549,23 +587,8 @@ def find_physics_path(
     physics_json_path: Optional[str],
 ) -> Optional[str]:
 
-    if not physics_json_path:
-        return None
-
-    if os.path.isfile(physics_json_path):
-        return os.path.abspath(
-            physics_json_path
-        )
-
-    candidate = os.path.join(
-        PROJECT_ROOT,
-        physics_json_path,
-    )
-
-    if os.path.isfile(candidate):
-        return os.path.abspath(candidate)
-
-    return None
+    resolved = _resolve_artifact_path(physics_json_path)
+    return os.path.abspath(resolved) if resolved else None
 
 
 # ============================================================================
@@ -600,6 +623,17 @@ async def analyze_variant(
             detail="Gene and variant are required.",
         )
 
+    if (
+        not re.match(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$", gene)
+        or not re.match(r"^[A-Za-z0-9._*+-]{1,64}$", variant)
+        or ".." in gene
+        or ".." in variant
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid gene or variant format.",
+        )
+
     warnings: Dict[str, str] = {}
 
     # ========================================================================
@@ -613,6 +647,8 @@ async def analyze_variant(
                 run_pipeline,
                 gene,
                 variant,
+                run_fetch_literature=False,
+                run_process_literature=False,
             )
         )
 
@@ -631,37 +667,34 @@ async def analyze_variant(
     # ========================================================================
 
     physics_data = None
+    resolved_physics_path = _resolve_artifact_path(physics_json_path)
 
-    if physics_json_path:
+    if resolved_physics_path:
 
-        if os.path.isfile(
-            physics_json_path
-        ):
+        try:
 
-            try:
+            with open(
+                resolved_physics_path,
+                "r",
+                encoding="utf-8",
+            ) as file:
 
-                with open(
-                    physics_json_path,
-                    "r",
-                    encoding="utf-8",
-                ) as file:
-
-                    physics_data = json.load(
-                        file
-                    )
-
-            except Exception as exc:
-
-                warnings["physics_error"] = (
-                    f"Failed to parse physics JSON: {str(exc)}"
+                physics_data = json.load(
+                    file
                 )
 
-        else:
+        except Exception as exc:
 
-            warnings["physics_missing"] = (
-                f"Physics JSON file missing at: "
-                f"{physics_json_path}"
+            warnings["physics_error"] = (
+                f"Failed to parse physics JSON: {str(exc)}"
             )
+
+    elif physics_json_path:
+
+        warnings["physics_missing"] = (
+            f"Physics JSON file missing at: "
+            f"{physics_json_path}"
+        )
 
     else:
 
@@ -674,32 +707,31 @@ async def analyze_variant(
     # ========================================================================
 
     pdb_content = None
+    resolved_pdb_path = _resolve_artifact_path(pdb_path)
 
-    if pdb_path:
+    if resolved_pdb_path:
 
-        if os.path.isfile(pdb_path):
+        try:
 
-            try:
+            with open(
+                resolved_pdb_path,
+                "r",
+                encoding="utf-8",
+            ) as file:
 
-                with open(
-                    pdb_path,
-                    "r",
-                    encoding="utf-8",
-                ) as file:
+                pdb_content = file.read()
 
-                    pdb_content = file.read()
+        except Exception as exc:
 
-            except Exception as exc:
-
-                warnings["pdb_error"] = (
-                    f"Failed to read PDB file: {str(exc)}"
-                )
-
-        else:
-
-            warnings["pdb_missing"] = (
-                f"PDB file missing at: {pdb_path}"
+            warnings["pdb_error"] = (
+                f"Failed to read PDB file: {str(exc)}"
             )
+
+    elif pdb_path:
+
+        warnings["pdb_missing"] = (
+            f"PDB file missing at: {pdb_path}"
+        )
 
     else:
 
@@ -720,6 +752,8 @@ async def analyze_variant(
     ] = None
 
     payload_note: Optional[str] = None
+    llm_directive: Optional[str] = None
+    evidence_lean: Optional[Dict[str, Any]] = None
 
     try:
 
@@ -735,6 +769,7 @@ async def analyze_variant(
             confidence_threshold=0.7,
             physics_path=physics_path,
             clinical_context=context_data,
+            pdb_path=resolved_pdb_path,
         )
 
         if isinstance(
@@ -757,6 +792,18 @@ async def analyze_variant(
             payload_note = (
                 evidence_payload.get(
                     "note"
+                )
+            )
+
+            llm_directive = (
+                evidence_payload.get(
+                    "llm_directive"
+                )
+            )
+
+            evidence_lean = (
+                evidence_payload.get(
+                    "evidence_lean"
                 )
             )
 
@@ -789,6 +836,8 @@ async def analyze_variant(
             context_data=context_data,
             evidence=evidence,
             status=pipeline_status,
+            llm_directive=llm_directive,
+            evidence_lean=evidence_lean,
         )
         if reasoning_res:
             clinical_narrative = reasoning_res.get("unstructured_verdict") or clinical_narrative
@@ -837,5 +886,6 @@ async def analyze_variant(
         clinical_narrative=clinical_narrative,
         structured_reasoning=structured_reasoning,
         reasoning_model=reasoning_model,
+        evidence_lean=evidence_lean,
         warnings=warnings if warnings else None,
     )

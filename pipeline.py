@@ -7,9 +7,16 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Iterable, Optional, Tuple
+
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DATA_DIR = os.path.join(PROJECT_ROOT, "data")
+DEFAULT_LITERATURE_DIR = os.path.join(DEFAULT_DATA_DIR, "literature")
+DEFAULT_ANALYSIS_DIR = os.path.join(DEFAULT_DATA_DIR, "analysis")
+DEFAULT_STRUCTURE_DIR = os.path.join(DEFAULT_DATA_DIR, "structure")
 
 
 @dataclass(frozen=True)
@@ -98,8 +105,103 @@ def _clean_literature_text(text: str | None) -> str:
     return cleaned.strip()
 
 
-def _literature_query(gene: str, variant: str) -> str:
-    return f'("{gene}" AND "{variant}") AND (pathogenic OR aggregation OR misfolding)'
+def _literature_query(
+    gene: str,
+    variant: str,
+    aliases: Optional[Iterable[str]] = None,
+) -> str:
+    """Neutral variant-level literature query without directional pathogenicity bias.
+
+    Expands to an OR clause across mature-chain / isoform aliases when provided
+    (e.g. ``"SOD1" AND ("V8E" OR "V7E")``).
+    """
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in [variant, *(list(aliases or ()))]:
+        tok = str(raw or "").strip()
+        if not tok:
+            continue
+        key = tok.upper()
+        if key not in seen:
+            seen.add(key)
+            terms.append(tok)
+        if len(terms) >= 6:
+            break
+    if len(terms) <= 1:
+        return f'"{gene}" AND "{variant}"'
+    variant_clause = " OR ".join(f'"{t}"' for t in terms)
+    return f'"{gene}" AND ({variant_clause})'
+
+
+def extract_variant_aliases(
+    context_data: Optional[dict],
+    variant: Optional[str] = None,
+) -> list[str]:
+    """Extract canonical + mature-chain + isoform 1-letter protein aliases from context."""
+    aliases: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: object) -> None:
+        tok = str(val or "").strip()
+        if tok and tok.upper() not in seen:
+            seen.add(tok.upper())
+            aliases.append(tok)
+
+    if variant:
+        _add(variant)
+    if not isinstance(context_data, dict):
+        return aliases
+
+    va = context_data.get("variant_aliases")
+    if isinstance(va, dict):
+        for key in ("mature_chain_aliases", "isoform_aliases", "all_aliases"):
+            vals = va.get(key)
+            if isinstance(vals, list):
+                for item in vals:
+                    _add(item)
+    elif isinstance(va, list):
+        for item in va:
+            _add(item)
+    return aliases
+
+
+def extract_uniprot_citation_pmids(context_data: Optional[dict]) -> list[str]:
+    """Extract normalized bare-digit PMIDs from clinical_context.uniprot_variant."""
+    if not isinstance(context_data, dict):
+        return []
+    uvar = context_data.get("uniprot_variant")
+    if not isinstance(uvar, dict):
+        vsc = context_data.get("variant_specific_context")
+        if isinstance(vsc, dict):
+            uvar = vsc.get("uniprot_variant")
+    if not isinstance(uvar, dict) or uvar.get("variant_match") is not True:
+        return []
+    raw_pmids = uvar.get("pmids")
+    if not isinstance(raw_pmids, list):
+        return []
+
+    pmids: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_pmids:
+        match = re.fullmatch(r"(?:PMID:?\s*)?(\d{4,10})", str(raw or "").strip(), flags=re.IGNORECASE)
+        if not match:
+            continue
+        pmid = match.group(1)
+        if pmid not in seen:
+            seen.add(pmid)
+            pmids.append(pmid)
+    return pmids
+
+
+def extract_context_citation_pmids(context_data: Optional[dict]) -> list[str]:
+    """Combine deduplicated exact-variant PMIDs from UniProt VAR_* and dbSNP."""
+    pmids: list[str] = []
+    seen: set[str] = set()
+    for pmid in (*extract_uniprot_citation_pmids(context_data), *extract_dbsnp_citation_pmids(context_data)):
+        if pmid not in seen:
+            seen.add(pmid)
+            pmids.append(pmid)
+    return pmids
 
 
 def extract_dbsnp_citation_pmids(context_data: Optional[dict]) -> list[str]:
@@ -208,18 +310,22 @@ def fetch_literature_json(
     gene: str,
     variant: str,
     *,
-    literature_dir: str = "data/literature",
+    literature_dir: str = DEFAULT_LITERATURE_DIR,
     max_papers: int = 100,
     extra_pmids: Optional[Iterable[str]] = None,
+    variant_aliases: Optional[Iterable[str]] = None,
 ) -> str:
     import requests
 
     _require_literature_runtime()
     _ensure_dir(literature_dir)
 
-    query = _literature_query(gene, variant)
+    from assemble_payload import canonical_target_id
+
+    query = _literature_query(gene, variant, aliases=variant_aliases)
     url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-    output_path = os.path.join(literature_dir, f"{gene}_{variant}_corpus.json")
+    target_id = canonical_target_id(gene, variant)
+    output_path = os.path.join(literature_dir, f"{target_id}_corpus.json")
 
     cached_papers: list[dict] = []
     if os.path.exists(output_path):
@@ -317,8 +423,19 @@ def fetch_literature_json(
         )
         return output_path
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(papers, f, indent=4, ensure_ascii=False)
+    import tempfile
+
+    base_dir = os.path.dirname(output_path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=base_dir, suffix=".json.tmp")
+    os.close(fd)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(papers, f, indent=4, ensure_ascii=False)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
     if last_fetch_error is not None:
         print(
@@ -374,14 +491,18 @@ def _chunk_by_words(text: str, chunk_size: int = 400, overlap: int = 80) -> list
 
 
 _TOKENIZER_CACHE = None
+_TOKENIZER_LOCK = threading.Lock()
 
-def process_literature_json(gene: str, variant: str, *, literature_dir: str = "data/literature") -> str:
+def process_literature_json(gene: str, variant: str, *, literature_dir: str = DEFAULT_LITERATURE_DIR) -> str:
     from transformers import AutoTokenizer
 
     _require_literature_runtime()
     _ensure_dir(literature_dir)
 
-    input_path = os.path.join(literature_dir, f"{gene}_{variant}_corpus.json")
+    from assemble_payload import canonical_target_id
+
+    target_id = canonical_target_id(gene, variant)
+    input_path = os.path.join(literature_dir, f"{target_id}_corpus.json")
     if not os.path.exists(input_path):
         raise RuntimeError(f"Literature corpus not found: {input_path}")
 
@@ -391,9 +512,10 @@ def process_literature_json(gene: str, variant: str, *, literature_dir: str = "d
     global _TOKENIZER_CACHE
     tokenizer = None
     try:
-        if _TOKENIZER_CACHE is None:
-            _TOKENIZER_CACHE = AutoTokenizer.from_pretrained("pritamdeka/S-PubMedBert-MS-MARCO", use_fast=True)
-        tokenizer = _TOKENIZER_CACHE
+        with _TOKENIZER_LOCK:
+            if _TOKENIZER_CACHE is None:
+                _TOKENIZER_CACHE = AutoTokenizer.from_pretrained("pritamdeka/S-PubMedBert-MS-MARCO", use_fast=True)
+            tokenizer = _TOKENIZER_CACHE
         if not tokenizer.is_fast:
             tokenizer = None
     except Exception:
@@ -421,9 +543,19 @@ def process_literature_json(gene: str, variant: str, *, literature_dir: str = "d
                 }
             )
 
-    output_path = os.path.join(literature_dir, f"{gene}_{variant}_chunked_corpus.json")
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(chunked_data, f, indent=4, ensure_ascii=False)
+    import tempfile
+
+    output_path = os.path.join(literature_dir, f"{target_id}_chunked_corpus.json")
+    fd, tmp_path = tempfile.mkstemp(dir=literature_dir, suffix=".json.tmp")
+    os.close(fd)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(chunked_data, f, indent=4, ensure_ascii=False)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
     return output_path
 
 
@@ -439,7 +571,7 @@ def run_pipeline(
     run_analysis: bool = True,
     run_fetch_literature: bool = True,
     run_process_literature: bool = True,
-    literature_dir: str = "data/literature",
+    literature_dir: str = DEFAULT_LITERATURE_DIR,
     analysis_out_dir: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[dict], Optional[str]]:
     """Runs structure -> context -> physics analysis.
@@ -535,8 +667,8 @@ def run_pipeline(
                 os.path.join(analysis_out_dir, f"{gene}_{variant}_physics.json")
             )
         candidate_paths.extend([
-            os.path.join("data", "analysis", f"{gene}_{variant}_physics.json"),
-            os.path.join("data", "structure", f"{gene}_{variant}_physics.json"),
+            os.path.join(DEFAULT_ANALYSIS_DIR, f"{gene}_{variant}_physics.json"),
+            os.path.join(DEFAULT_STRUCTURE_DIR, f"{gene}_{variant}_physics.json"),
         ])
         physics_json_path = next(
             (path for path in candidate_paths if os.path.exists(path)),
@@ -547,12 +679,25 @@ def run_pipeline(
         if not variant:
             raise ValueError("--variant is required to run literature stages")
 
-        dbsnp_pmids = extract_dbsnp_citation_pmids(context_data)
+        citation_pmids = extract_context_citation_pmids(context_data)
+        variant_aliases = extract_variant_aliases(context_data, variant)
         if run_fetch_literature and run_process_literature:
-            fetch_literature_json(gene, variant, literature_dir=literature_dir, extra_pmids=dbsnp_pmids)
+            fetch_literature_json(
+                gene,
+                variant,
+                literature_dir=literature_dir,
+                extra_pmids=citation_pmids,
+                variant_aliases=variant_aliases,
+            )
             process_literature_json(gene, variant, literature_dir=literature_dir)
         elif run_fetch_literature:
-            fetch_literature_json(gene, variant, literature_dir=literature_dir, extra_pmids=dbsnp_pmids)
+            fetch_literature_json(
+                gene,
+                variant,
+                literature_dir=literature_dir,
+                extra_pmids=citation_pmids,
+                variant_aliases=variant_aliases,
+            )
         elif run_process_literature:
             process_literature_json(gene, variant, literature_dir=literature_dir)
 
@@ -599,12 +744,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument(
         "--literature-dir",
         help="Directory for literature JSON outputs",
-        default="data/literature",
+        default=DEFAULT_LITERATURE_DIR,
     )
     parser.add_argument(
         "--analysis-out-dir",
-        help="Where to save physics JSON output (default: data/analysis)",
-        default="data/analysis",
+        help="Where to save physics JSON output (default: <project_root>/data/analysis)",
+        default=DEFAULT_ANALYSIS_DIR,
     )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -714,7 +859,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                             ranked_results = []
 
                         # ── Assemble payload ──────────────────────────────────
-                        output_payload_path = f"data/{target.gene}_{target.variant}_payload.json"
+                        output_payload_path = os.path.join(DEFAULT_DATA_DIR, f"{target.gene}_{target.variant}_payload.json")
                         payload = phase_4_assemble_payload(
                             query=nlp_query,
                             ranked_results=ranked_results,

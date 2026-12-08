@@ -68,6 +68,7 @@ _NOISY_DISEASE_TERMS = {
     "genetic disease",
     "phenotype not specified",
     "see cases",
+    "pathogenic variants found",
 }
 
 
@@ -190,22 +191,29 @@ def extract_signals(physics):
 def extract_clinical_signals(clinical_context, gene=None):
     """
     Extracts retrieval-useful, non-leaking clinical context signals:
-      - rsid (from dbSNP) for exact-match boosting & query anchoring
+      - rsid (from dbSNP or UniProt exact-variant cross-reference) for exact-match
+        boosting & query anchoring
       - hgvs_protein (e.g. 'p.Ala53Thr' from ClinGen Allele Registry)
+      - variant_aliases (mature-chain / isoform 1-letter protein aliases, e.g. ['V7E']
+        for SOD1 V8E or ['S744L', 'S352L'] for MAPT S669L)
       - diseases (deduplicated, cleaned top disease/phenotype names from
-        ClinVar conditions, OpenTargets precision layer, and Ensembl recall layer)
+        ClinVar conditions, UniProt exact-variant diseases, OpenTargets precision
+        layer, and Ensembl recall layer)
 
-    Deliberately excludes pathogenicity verdicts (e.g. ClinVar significance or
-    AlphaMissense labels) so retrieval stays unbiased.
+    Deliberately excludes pathogenicity verdicts (e.g. ClinVar significance,
+    UniProt LP/P vs LB/B labels, or AlphaMissense labels) so retrieval stays unbiased.
     """
     if not isinstance(clinical_context, dict):
-        return {"rsid": None, "hgvs_protein": None, "diseases": []}
+        return {"rsid": None, "hgvs_protein": None, "diseases": [], "variant_aliases": []}
 
-    # 1. dbSNP rsID
+    # 1. dbSNP rsID (with UniProt exact-variant dbSNP fallback)
     rsid = None
     dbsnp = clinical_context.get("dbsnp")
     if isinstance(dbsnp, dict) and dbsnp.get("rsid"):
         rsid = str(dbsnp["rsid"]).strip()
+    uniprot_var = clinical_context.get("uniprot_variant")
+    if not rsid and isinstance(uniprot_var, dict) and uniprot_var.get("dbsnp_id"):
+        rsid = str(uniprot_var["dbsnp_id"]).strip()
 
     # 2. HGVS protein notation from ClinGen Allele Registry (e.g. "p.Ala53Thr")
     hgvs_protein = None
@@ -216,15 +224,42 @@ def extract_clinical_signals(clinical_context, gene=None):
         if m:
             hgvs_protein = m.group(1)
 
+    # 2b. Mature-chain & isoform protein aliases (e.g. V7E, V30M, S352L, S744L)
+    variant_aliases = []
+    raw_aliases = clinical_context.get("variant_aliases")
+    canonical_var = str(clinical_context.get("variant") or "").strip().upper()
+    alias_candidates = []
+    if isinstance(raw_aliases, dict):
+        for key in ("mature_chain_aliases", "isoform_aliases", "all_aliases"):
+            vals = raw_aliases.get(key)
+            if isinstance(vals, list):
+                alias_candidates.extend(vals)
+    elif isinstance(raw_aliases, list):
+        alias_candidates.extend(raw_aliases)
+    for alias in alias_candidates:
+        clean_al = str(alias or "").strip()
+        if not clean_al:
+            continue
+        if canonical_var and clean_al.upper() == canonical_var:
+            continue
+        if clean_al not in variant_aliases:
+            variant_aliases.append(clean_al)
+
     # 3. Disease / phenotype names (ordered by specificity)
     raw_diseases = []
 
-    # 3a. ClinVar exact-variant conditions
+    # 3a. ClinVar exact-variant conditions (skip gene-level placeholder strings)
     clinvar = clinical_context.get("clinvar")
-    if isinstance(clinvar, dict):
+    if isinstance(clinvar, dict) and clinvar.get("scope") != "gene_level":
         conditions = clinvar.get("conditions")
         if isinstance(conditions, list):
             raw_diseases.extend(conditions)
+
+    # 3a-ii. UniProt exact-variant disease associations (never gene-level descriptions)
+    if isinstance(uniprot_var, dict) and uniprot_var.get("variant_match") is True:
+        u_diseases = uniprot_var.get("diseases")
+        if isinstance(u_diseases, list):
+            raw_diseases.extend(u_diseases)
 
     # 3b. OpenTargets validated gene-disease associations
     gene_ctx = clinical_context.get("gene_level_context") or {}
@@ -266,6 +301,7 @@ def extract_clinical_signals(clinical_context, gene=None):
         "rsid": rsid,
         "hgvs_protein": hgvs_protein,
         "diseases": diseases,
+        "variant_aliases": variant_aliases,
     }
 
 
@@ -377,6 +413,7 @@ def _build_variant_aliases(signals, clinical_signals=None):
     Produces the set of exact variant identifier aliases used as keyword boost
     hints by vector_engine's cross-encoder safety net.
     E.g. A53T + rs104893877 → ['A53T', 'Ala53Thr', 'p.Ala53Thr', 'rs104893877'].
+    Also expands mature-chain / isoform aliases (e.g. V7E → 'V7E', 'Val7Glu', 'p.Val7Glu').
     """
     raw = signals["variant"]
     pos = signals["pos"]
@@ -394,6 +431,19 @@ def _build_variant_aliases(signals, clinical_signals=None):
     if isinstance(clinical_signals, dict):
         if clinical_signals.get("hgvs_protein"):
             aliases.append(clinical_signals["hgvs_protein"])
+        for extra in clinical_signals.get("variant_aliases") or []:
+            clean = str(extra or "").strip()
+            if not clean:
+                continue
+            aliases.append(clean)
+            m = re.match(r"^([A-Za-z])(\d+)([A-Za-z*])$", clean)
+            if m:
+                e_wt, e_pos, e_mut = m.groups()
+                e_wt3 = _to_three_letter(e_wt)
+                e_mut3 = _to_three_letter(e_mut)
+                if e_wt3 and e_mut3:
+                    aliases.append(f"{e_wt3}{e_pos}{e_mut3}")
+                    aliases.append(f"p.{e_wt3}{e_pos}{e_mut3}")
         if clinical_signals.get("rsid"):
             aliases.append(clinical_signals["rsid"])
 
@@ -459,6 +509,9 @@ def construct_query(signals, mechanisms, clinical_context=None, gene=None):
     anchor_extras = []
     if three_letter and three_letter != signals["variant"]:
         anchor_extras.append(three_letter)
+    for alt_alias in (clinical_signals.get("variant_aliases") or [])[:3]:
+        if alt_alias and alt_alias != signals["variant"] and alt_alias not in anchor_extras:
+            anchor_extras.append(alt_alias)
     if clinical_signals["rsid"]:
         anchor_extras.append(clinical_signals["rsid"])
 

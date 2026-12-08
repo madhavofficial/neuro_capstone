@@ -22,6 +22,9 @@ import warnings
 # Suppress Biopython warnings
 warnings.filterwarnings('ignore')
 
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_ANALYSIS_DIR = os.path.join(PROJECT_ROOT, "data", "analysis")
+
 
 def _as_float_or_none(x):
     try:
@@ -90,7 +93,7 @@ def _print_comparison_table(comparison_view: dict, *, title: str | None = None):
     print(line("="))
 
 
-def _default_physics_json_path(pdb_path: str, variant_code: str, out_dir: str = "data/analysis") -> str:
+def _default_physics_json_path(pdb_path: str, variant_code: str, out_dir: str = DEFAULT_ANALYSIS_DIR) -> str:
     base_name = os.path.basename(pdb_path).replace(".pdb", "")
     os.makedirs(out_dir, exist_ok=True)
     return os.path.join(out_dir, f"{base_name}_{variant_code}_physics.json")
@@ -111,12 +114,13 @@ CHARGED_ATOMS = {
     "ARG": ["NH1", "NH2"],
     "LYS": ["NZ"],
     "HIS": ["ND1", "NE2"],
+    "HIP": ["ND1", "NE2"],
     "ASP": ["OD1", "OD2"],
     "GLU": ["OE1", "OE2"],
 }
 
 # Used for a stricter GLY -> rigid substitution backbone warning.
-RIGID_RESIDUES = {"VAL", "ILE", "THR", "TRP", "PHE", "TYR", "LEU"}
+RIGID_RESIDUES = {"VAL", "ILE", "THR", "TRP", "PHE", "TYR", "LEU", "PRO"}
 
 POLAR_ATOM_NAMES = {
     "O",
@@ -196,12 +200,24 @@ AGGREGATION_A3V = {
 PACKING_VOLUME_LOSS = 20.0
 PACKING_CONTACT_DISTANCE = 4.5
 _BACKBONE_ATOMS = {"N", "CA", "C", "O", "OXT"}
-_POSITIVE_RESIDUES = {"ARG", "LYS", "HIS", "HSD", "HSE", "HIP"}
+# Only explicitly protonated histidine (HIP) is treated as positively charged;
+# generic HIS has unspecified protonation (predominantly neutral at pH 7.4).
+_POSITIVE_RESIDUES = {"ARG", "LYS", "HIP"}
 _NEGATIVE_RESIDUES = {"ASP", "GLU"}
 _POLAR_RESIDUES = {
-    "SER", "THR", "TYR", "ASN", "GLN", "HIS", "TRP", "LYS", "ARG", "ASP", "GLU",
+    "SER", "THR", "TYR", "ASN", "GLN", "HIS", "HSD", "HSE", "HIP", "TRP", "LYS", "ARG", "ASP", "GLU",
 }
 _CYS_RESIDUES = {"CYS", "CYX"}
+
+
+def _canonical_aa_group(resname: str) -> str:
+    """Collapse protonation/disulfide variants to their canonical 3-letter AA for WT verification."""
+    norm = normalize_resname(resname)
+    if norm in {"HSD", "HSE", "HIP"}:
+        return "HIS"
+    if norm in {"CYX", "CYM"}:
+        return "CYS"
+    return norm
 
 def one_to_three(one_letter):
     return AA_MAP_1_TO_3.get(one_letter.upper())
@@ -285,13 +301,21 @@ def get_chain(model, chain_id: str | None):
 
 
 def find_residue_by_resseq(chain, resseq: int):
-    """Finds a standard amino-acid residue by its sequence number (resseq)."""
+    """Finds a standard amino-acid residue by its sequence number (resseq).
+
+    Prefers blank insertion code (' ') so insertion-coded residues (e.g. 53A)
+    do not shadow the canonical residue at ``resseq``.
+    """
+    fallback = None
     for residue in chain:
         if residue.id[0] != " ":
             continue
         if residue.id[1] == resseq:
-            return residue
-    return None
+            if residue.id[2] == " ":
+                return residue
+            if fallback is None:
+                fallback = residue
+    return fallback
 
 
 def _min_atom_distance(res1, atom_names1: list[str], res2, atom_names2: list[str]) -> float:
@@ -319,32 +343,36 @@ def _iter_polar_atoms(residue):
 
 
 def _check_hbond_geometry(donor_atom, acceptor_atom, donor_heavy_atom) -> bool:
-    """Check if D-H...A geometry is compatible with H-bonding (angle > 120°).
-    
-    Since PDB files often lack explicit hydrogens, we approximate:
-    - Use donor heavy atom (N or O) as proxy for hydrogen direction
-    - Check D...A distance < 3.5 Å (already done by caller)
-    - Check D-heavy...A angle > 90° (relaxed from ideal 120° due to H approximation)
-    
+    """Check if heavy—D···A geometry is compatible with H-bonding (angle > 90°).
+
+    Since PDB files often lack explicit hydrogens, we evaluate the angle at the
+    donor atom vertex (heavy_atom ← donor_atom → acceptor_atom):
+    - For a real linear or tetrahedral H-bond (e.g., CB—OG—H···A), the
+      heavy—D···A angle is obtuse (> 90°, typically ~105°–180°).
+    - Acceptors positioned back behind the donor toward the heavy atom have an
+      acute angle (< 90°) and are rejected.
+
     Returns True if geometry permits H-bond.
     """
     try:
-        # Vector from donor heavy atom to acceptor
-        vec_donor_to_acceptor = acceptor_atom.get_coord() - donor_heavy_atom.get_coord()
-        vec_donor_to_polar = donor_atom.get_coord() - donor_heavy_atom.get_coord()
-        
-        # Angle between D-heavy → D-polar and D-heavy → acceptor
-        # If angle > 90°, geometry is reasonable for H-bond
-        dot_product = np.dot(vec_donor_to_acceptor, vec_donor_to_polar)
-        norm_product = np.linalg.norm(vec_donor_to_acceptor) * np.linalg.norm(vec_donor_to_polar)
-        
+        # Degenerate fallback when caller could not supply a distinct heavy atom
+        if donor_heavy_atom is donor_atom:
+            return True
+
+        # Vectors originating at donor_atom vertex
+        vec_to_heavy = donor_heavy_atom.get_coord() - donor_atom.get_coord()
+        vec_to_acceptor = acceptor_atom.get_coord() - donor_atom.get_coord()
+
+        dot_product = np.dot(vec_to_heavy, vec_to_acceptor)
+        norm_product = np.linalg.norm(vec_to_heavy) * np.linalg.norm(vec_to_acceptor)
+
         if norm_product < 1e-6:
             return False
-        
+
         cos_angle = dot_product / norm_product
         angle_deg = np.degrees(np.arccos(np.clip(cos_angle, -1.0, 1.0)))
-        
-        # Relaxed criterion: angle > 90° (in practice, H would extend further)
+
+        # Relaxed criterion: heavy—D···A angle > 90°
         return angle_deg > 90.0
     except Exception:
         # If geometry check fails, conservatively assume H-bond possible
@@ -362,8 +390,8 @@ def _get_hbond_donors_acceptors(residue):
     acceptors = []
     resname = normalize_resname(residue.get_resname())
     
-    # Backbone always has N-H donor and C=O acceptor
-    if "N" in residue:
+    # Backbone has N-H donor (except PRO, which is an imino acid lacking amide H) and C=O acceptor
+    if "N" in residue and resname != "PRO":
         donors.append((residue["N"], residue["CA"] if "CA" in residue else residue["N"]))
     if "O" in residue:
         acceptors.append((residue["O"], residue["C"] if "C" in residue else residue["O"]))
@@ -427,24 +455,29 @@ def _get_hbond_donors_acceptors(residue):
 def safe_secondary_structure(model, pdb_path: str, chain_id: str, residue) -> str:
     """Returns DSSP secondary structure label if mkdssp/dssp is installed."""
     sec_struct = "Unknown"
-    try:
-        dssp = DSSP(model, pdb_path, dssp="mkdssp")
-        dssp_key = (chain_id, residue.id)
-        if dssp_key in dssp:
-            code = dssp[dssp_key][2]
-            sec_struct_map = {
-                "H": "Alpha Helix",
-                "B": "Beta Bridge",
-                "E": "Beta Sheet",
-                "G": "Helix-3",
-                "I": "Helix-5",
-                "T": "Turn",
-                "S": "Bend",
-                "-": "Loop",
-            }
-            sec_struct = sec_struct_map.get(code, "Loop")
-    except Exception as e:
-        print(f"[WARN] DSSP Warning: {e}. (Is mkdssp installed?)")
+    sec_struct_map = {
+        "H": "Alpha Helix",
+        "B": "Beta Bridge",
+        "E": "Beta Sheet",
+        "G": "Helix-3",
+        "I": "Helix-5",
+        "T": "Turn",
+        "S": "Bend",
+        "-": "Loop",
+    }
+    last_err = None
+    for dssp_bin in ("mkdssp", "dssp"):
+        try:
+            dssp = DSSP(model, pdb_path, dssp=dssp_bin)
+            dssp_key = (chain_id, residue.id)
+            if dssp_key in dssp:
+                code = dssp[dssp_key][2]
+                sec_struct = sec_struct_map.get(code, "Loop")
+            return sec_struct
+        except Exception as e:
+            last_err = e
+    if last_err is not None:
+        print(f"[WARN] DSSP Warning: {last_err}. (Is mkdssp/dssp installed?)")
     return sec_struct
 
 
@@ -522,6 +555,7 @@ def get_interactions(structure, model_id, chain_id, res_id, wt_resname, mut_resn
     interactions = {
         "salt_bridges_lost": [],
         "salt_bridges_gained": [],
+        "salt_bridges_gained_potential": [],
         "disulfides_lost": [],
         "disulfides_gained": [],
         "h_bonds_lost_est": 0,
@@ -537,8 +571,8 @@ def get_interactions(structure, model_id, chain_id, res_id, wt_resname, mut_resn
     neighbor_residues = ns.search(center_atom.get_coord(), 12.0, level="R")
 
     # 7) Salt bridges: charged atom distance < 4.0Å
-    positive = {"ARG", "LYS", "HIS", "HSD", "HSE", "HIP"}  # Include histidine variants
-    negative = {"ASP", "GLU"}
+    positive = _POSITIVE_RESIDUES
+    negative = _NEGATIVE_RESIDUES
     
     # LOSS: WT has charge, forms bridge, MUT loses it
     if wt_resname in positive or wt_resname in negative:
@@ -569,14 +603,14 @@ def get_interactions(structure, model_id, chain_id, res_id, wt_resname, mut_resn
             if mut_is_neutral or mut_flips:
                 interactions["salt_bridges_lost"].append(f"{neighbor_name}{neighbor.id[1]}")
     
-    # GAIN: WT neutral/opposite, MUT gains compatible charge
+    # GAIN: WT neutral or opposite charge, MUT gains compatible charge
     if mut_resname in positive or mut_resname in negative:
         wt_is_neutral = wt_resname not in (positive | negative)
-        wt_is_same_sign = (wt_resname in positive and mut_resname in positive) or (
-            wt_resname in negative and mut_resname in negative
+        wt_flips = (wt_resname in positive and mut_resname in negative) or (
+            wt_resname in negative and mut_resname in positive
         )
         
-        if wt_is_neutral or wt_is_same_sign:
+        if wt_is_neutral or wt_flips:
             # MUT could form new bridges with oppositely charged neighbors
             for neighbor in neighbor_residues:
                 if neighbor is target_res:
@@ -592,14 +626,14 @@ def get_interactions(structure, model_id, chain_id, res_id, wt_resname, mut_resn
                 if not mut_creates_bridge:
                     continue
                 
-                # Assume mutation preserves backbone geometry - use existing CA distance as proxy
-                # If neighbor is within salt bridge range of WT CA, MUT could form bridge
+                # Without a modeled mutant side chain, CA-CA proximity (< 8.0 Å) is only
+                # a potential interaction, not an observed salt bridge. Record it under
+                # salt_bridges_gained_potential while keeping salt_bridges_gained empty.
                 neighbor_atoms = CHARGED_ATOMS.get(neighbor_name, [])
                 if neighbor_atoms and "CA" in target_res:
                     ca_dist = target_res["CA"] - neighbor["CA"] if "CA" in neighbor else float("inf")
-                    # Conservative estimate: only flag if CAs are close enough for sidechain contact
-                    if ca_dist < 8.0:  # Arg/Lys sidechains can extend ~6-7Å from CA
-                        interactions["salt_bridges_gained"].append(f"{neighbor_name}{neighbor.id[1]}")
+                    if ca_dist < 8.0:
+                        interactions["salt_bridges_gained_potential"].append(f"{neighbor_name}{neighbor.id[1]}")
 
     # 8) Disulfides: SG-SG < 2.5Å
     cys_variants = {"CYS", "CYX"}  # Include disulfide-bonded cysteine
@@ -647,32 +681,46 @@ def get_interactions(structure, model_id, chain_id, res_id, wt_resname, mut_resn
         "GLU",
     }
     
-    # LOSS: WT is polar, MUT is not
-    if wt_resname in polar_residues and mut_resname not in polar_residues:
-        h_loss_count = 0
+    # LOSS: WT is polar, MUT is not (count side-chain H-bonds lost; backbone N/O are preserved
+    # on substitution, except backbone N-H donor lost when mutating into PRO).
+    h_loss_count = 0
+    if (wt_resname in polar_residues and mut_resname not in polar_residues) or (
+        wt_resname != "PRO" and mut_resname == "PRO"
+    ):
         wt_donors, wt_acceptors = _get_hbond_donors_acceptors(target_res)
-        
+        losing_sidechain = wt_resname in polar_residues and mut_resname not in polar_residues
+        losing_backbone_nh = wt_resname != "PRO" and mut_resname == "PRO"
+
         for neighbor in neighbor_residues:
             if neighbor is target_res:
                 continue
             neighbor_donors, neighbor_acceptors = _get_hbond_donors_acceptors(neighbor)
-            
+
             # Check WT as donor to neighbor as acceptor
             for wt_donor, wt_heavy in wt_donors:
+                atom_name = wt_donor.get_name().strip()
+                if atom_name in _BACKBONE_ATOMS:
+                    if not (losing_backbone_nh and atom_name == "N"):
+                        continue
+                elif not losing_sidechain:
+                    continue
                 for neighbor_acceptor, neighbor_heavy in neighbor_acceptors:
                     dist = wt_donor - neighbor_acceptor
                     if dist < 3.5 and _check_hbond_geometry(wt_donor, neighbor_acceptor, wt_heavy):
                         h_loss_count += 1
                         break
-            
-            # Check WT as acceptor to neighbor as donor
-            for wt_acceptor, wt_heavy in wt_acceptors:
-                for neighbor_donor, neighbor_heavy in neighbor_donors:
-                    dist = neighbor_donor - wt_acceptor
-                    if dist < 3.5 and _check_hbond_geometry(neighbor_donor, wt_acceptor, neighbor_heavy):
-                        h_loss_count += 1
-                        break
-        
+
+            # Check WT as acceptor to neighbor as donor (side-chain only; backbone C=O persists)
+            if losing_sidechain:
+                for wt_acceptor, wt_heavy in wt_acceptors:
+                    if wt_acceptor.get_name().strip() in _BACKBONE_ATOMS:
+                        continue
+                    for neighbor_donor, neighbor_heavy in neighbor_donors:
+                        dist = neighbor_donor - wt_acceptor
+                        if dist < 3.5 and _check_hbond_geometry(neighbor_donor, wt_acceptor, neighbor_heavy):
+                            h_loss_count += 1
+                            break
+
         interactions["h_bonds_lost_est"] = h_loss_count
     
     # GAIN: WT is not polar, MUT is polar (approximate based on backbone + sidechain reach)
@@ -909,6 +957,14 @@ def analyze_protein(pdb_path, variant_code, *, chain_id: str | None = None, verb
         print(f"[ERROR] Error: Residue {res_id} not found in PDB.")
         return None
 
+    actual_wt_3 = normalize_resname(target_res.get_resname())
+    if _canonical_aa_group(actual_wt_3) != _canonical_aa_group(wt_3):
+        print(
+            f"[ERROR] Wild-type residue mismatch at position {res_id} (chain {chain.id}): "
+            f"expected {wt_3}, found {actual_wt_3} in PDB."
+        )
+        return None
+
     # C. Run DSSP (Feature 2: Secondary Structure)
     # NOTE: Requires 'dssp' or 'mkdssp' installed on OS
     sec_struct = safe_secondary_structure(model, pdb_path, chain.id, target_res)
@@ -997,6 +1053,7 @@ def analyze_protein(pdb_path, variant_code, *, chain_id: str | None = None, verb
             "delta_charge": d_charge
         },
         "structural_context_wt": {
+            "resolved_residue_index": int(res_id),
             "sasa": round(sasa, 2),
             "exposure": exposure,
             "secondary_structure": sec_struct,
@@ -1005,6 +1062,7 @@ def analyze_protein(pdb_path, variant_code, *, chain_id: str | None = None, verb
         "stability_audit": {
             "salt_bridges_lost": interaction_data['salt_bridges_lost'],
             "salt_bridges_gained": interaction_data['salt_bridges_gained'],
+            "salt_bridges_gained_potential": interaction_data.get('salt_bridges_gained_potential', []),
             "disulfides_lost": interaction_data['disulfides_lost'],
             "disulfides_gained": interaction_data['disulfides_gained'],
             "h_bonds_lost_est": interaction_data['h_bonds_lost_est'],
@@ -1026,7 +1084,15 @@ def analyze_variant_pair(wt_pdb_path: str, mut_pdb_path: str, variant_code: str,
     mut_structure = load_structure(mut_pdb_path)
 
     wt_metrics = compute_site_metrics(wt_structure, wt_pdb_path, chain_id=chain_wt, resseq=resseq)
+    if _canonical_aa_group(wt_metrics["resname"]) != _canonical_aa_group(wt_3):
+        raise ValueError(
+            f"Wild-type residue mismatch at position {resseq}: expected {wt_3}, found {wt_metrics['resname']}."
+        )
     mut_metrics = compute_site_metrics(mut_structure, mut_pdb_path, chain_id=chain_mut, resseq=resseq)
+    if _canonical_aa_group(mut_metrics["resname"]) != _canonical_aa_group(mut_3):
+        raise ValueError(
+            f"Mutant residue mismatch at position {resseq}: expected {mut_3}, found {mut_metrics['resname']}."
+        )
 
     d_vol = VOLUME.get(mut_3, 0) - VOLUME.get(wt_3, 0)
     d_hydro = HYDROPHOBICITY.get(mut_3, 0) - HYDROPHOBICITY.get(wt_3, 0)
@@ -1131,8 +1197,8 @@ if __name__ == "__main__":
     parser.add_argument("--chain", help="Chain ID (single-structure mode; default: first chain)", default=None)
     parser.add_argument(
         "--analysis-out-dir",
-        help="Directory to save JSON output (default: data/analysis)",
-        default="data/analysis",
+        help="Directory to save JSON output (default: <project_root>/data/analysis)",
+        default=DEFAULT_ANALYSIS_DIR,
     )
     parser.add_argument("--out", help="Output JSON path (default: <variant>_analysis.json)", default=None)
     parser.add_argument("--no-table", action="store_true", help="Do not print side-by-side comparison table")

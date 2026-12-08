@@ -58,9 +58,19 @@ def phase_1_fetch_literature(
     logger.info(f">> Phase 1: Fetching literature for {gene} {variant}...")
     
     try:
-        from pipeline import extract_dbsnp_citation_pmids, fetch_literature_json
-        dbsnp_pmids = extract_dbsnp_citation_pmids(clinical_context)
-        corpus_path = fetch_literature_json(gene, variant, extra_pmids=dbsnp_pmids)
+        from pipeline import (
+            extract_context_citation_pmids,
+            extract_variant_aliases,
+            fetch_literature_json,
+        )
+        citation_pmids = extract_context_citation_pmids(clinical_context)
+        variant_aliases = extract_variant_aliases(clinical_context, variant)
+        corpus_path = fetch_literature_json(
+            gene,
+            variant,
+            extra_pmids=citation_pmids,
+            variant_aliases=variant_aliases,
+        )
         logger.info(f"[OK] Phase 1 complete: {corpus_path}")
         return corpus_path
     except Exception as e:
@@ -180,10 +190,15 @@ def phase_4_assemble_payload(
     query: str,
     ranked_results: List[Dict[str, Any]],
     confidence_threshold: float = 0.7,
-    output_path: str = "data/context_payload.json",
+    output_path: Optional[str] = None,
     physics_vector: Optional[Dict[str, Any]] = None,
     rag_status: str = "NULL_RESULTS",
     clinical_context: Optional[Dict[str, Any]] = None,
+    gene: Optional[str] = None,
+    variant: Optional[str] = None,
+    pdb_path: Optional[str] = None,
+    corpus_chunks: Optional[List[Dict[str, Any]]] = None,
+    clinvar_same_pos_records: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Execute assemble_payload module.
@@ -215,14 +230,21 @@ def phase_4_assemble_payload(
     try:
         import assemble_payload
 
+        resolved_output_path = output_path if output_path is not None else assemble_payload.OUTPUT_PATH
+
         payload = assemble_payload.run(
             query=query,
             ranked_results=ranked_results,
             confidence_threshold=confidence_threshold,
-            output_path=output_path,
+            output_path=resolved_output_path,
             physics_vector=physics_vector,
             rag_status=rag_status,
             clinical_context=clinical_context,
+            gene=gene,
+            variant=variant,
+            pdb_path=pdb_path,
+            corpus_chunks=corpus_chunks,
+            clinvar_same_pos_records=clinvar_same_pos_records,
         )
 
         status = payload["status"]
@@ -257,6 +279,7 @@ def run_full_pipeline(
     physics_path: Optional[str] = None,
     mechanism_tags: Optional[List[str]] = None,
     clinical_context: Optional[Dict[str, Any]] = None,
+    pdb_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute the complete evidence pipeline in strict sequence.
@@ -346,56 +369,101 @@ def run_full_pipeline(
     logger.info("=" * 70)
 
     try:
-        # Phase 1: Fetch Literature
-        if 1 not in skip_phases:
-            corpus_path = phase_1_fetch_literature(gene, variant, clinical_context=clinical_context)
-        else:
-            logger.info("[SKIP]  Skipping Phase 1")
-            corpus_path = f"data/literature/{gene}_{variant}_corpus.json"
+        from assemble_payload import DATA_DIR as _PROJECT_DATA_DIR
+        import vector_engine as _ve
 
-        # Phase 2: Process Literature
-        if 2 not in skip_phases:
-            chunked_path = phase_2_process_literature(gene, variant, corpus_path)
-        else:
-            logger.info("[SKIP]  Skipping Phase 2")
-            chunked_path = corpus_path
+        target_id = _ve._safe_target_id(gene, variant)
+        with _ve.target_lock(gene, variant):
+            # Phase 1: Fetch Literature
+            if 1 not in skip_phases:
+                corpus_path = phase_1_fetch_literature(gene, variant, clinical_context=clinical_context)
+            else:
+                logger.info("[SKIP]  Skipping Phase 1")
+                corpus_path = os.path.join(_PROJECT_DATA_DIR, "literature", f"{target_id}_corpus.json")
 
-        # Phase 3: Vector Engine (with keyword safety-net hints)
-        _rag_status = "NULL_RESULTS"   # updated below based on retrieval outcome
-        if 3 not in skip_phases:
-            try:
-                ranked_results = phase_3_vector_engine(
-                    gene, variant, query, keyword_boost_hints=keyword_boost_hints
-                )
-                _rag_status = "SUCCESS" if ranked_results else "NULL_RESULTS"
-            except Exception as e3:
-                if type(e3).__name__ == "EmptyCorpusError":
-                    _rag_status = "NULL_RESULTS"
-                    logger.info(f"[INFO]  Phase 3 retrieval found 0 chunks (NULL_RESULTS): {e3}")
-                else:
-                    err_msg = str(e3).lower()
-                    _rag_status = "TIMEOUT_ERROR" if "timeout" in err_msg else "NULL_RESULTS"
-                    logger.warning(f"[WARN]  Phase 3 retrieval issue ({_rag_status}): {e3}")
+            # Phase 2: Process Literature
+            if 2 not in skip_phases:
+                chunked_path = phase_2_process_literature(gene, variant, corpus_path)
+            else:
+                logger.info("[SKIP]  Skipping Phase 2")
+                chunked_path = corpus_path
+
+            # Phase 3: Vector Engine (with keyword safety-net hints)
+            _rag_status = "NULL_RESULTS"   # updated below based on retrieval outcome
+            if 3 not in skip_phases:
+                try:
+                    ranked_results = phase_3_vector_engine(
+                        gene, variant, query, keyword_boost_hints=keyword_boost_hints
+                    )
+                    _rag_status = "SUCCESS" if ranked_results else "NULL_RESULTS"
+                except Exception as e3:
+                    if type(e3).__name__ == "EmptyCorpusError":
+                        _rag_status = "NULL_RESULTS"
+                        logger.info(f"[INFO]  Phase 3 retrieval found 0 chunks (NULL_RESULTS): {e3}")
+                    else:
+                        err_msg = str(e3).lower()
+                        _rag_status = "TIMEOUT_ERROR" if "timeout" in err_msg else "NULL_RESULTS"
+                        logger.warning(f"[WARN]  Phase 3 retrieval issue ({_rag_status}): {e3}")
+                    ranked_results = []
+            else:
+                logger.info("[SKIP]  Skipping Phase 3")
                 ranked_results = []
-        else:
-            logger.info("[SKIP]  Skipping Phase 3")
-            ranked_results = []
 
-        # Phase 4: Assemble Payload (physics_vector + rag_status enable confidence matrix)
-        if 4 not in skip_phases:
-            payload = phase_4_assemble_payload(
-                query, ranked_results, confidence_threshold,
-                physics_vector=physics_dict,
-                rag_status=_rag_status,
-                clinical_context=clinical_context,
-            )
-        else:
-            logger.info("[SKIP]  Skipping Phase 4")
-            payload = {
-                "status": "skipped",
-                "query": query,
-                "evidence": []
-            }
+            # Phase 4: Assemble Payload (target-specific output path to avoid cross-target overwrites)
+            if 4 not in skip_phases:
+                # Load the pre-threshold chunked corpus so evidence_lean can verify blankness
+                # before the confidence filter. A missing corpus stays None (never counts as blank).
+                corpus_chunks: Optional[List[Dict[str, Any]]] = None
+                if chunked_path and os.path.isfile(chunked_path):
+                    try:
+                        with open(chunked_path, "r", encoding="utf-8") as cf:
+                            loaded_chunks = json.load(cf)
+                        if isinstance(loaded_chunks, list):
+                            corpus_chunks = loaded_chunks
+                    except Exception as exc:
+                        logger.warning(f"[WARN]  Could not load chunked corpus for blank check: {exc}")
+
+                # Single ClinVar same-position query ONLY after true blank check passes
+                clinvar_same_pos_records: Optional[List[Dict[str, Any]]] = None
+                try:
+                    from evidence_lean import (
+                        _parse_missense,
+                        is_true_blank_variant,
+                        resolve_target_residue_index,
+                    )
+                    if is_true_blank_variant(variant, clinical_context, corpus_chunks):
+                        parsed_v = _parse_missense(variant)
+                        resolved_pos = resolve_target_residue_index(variant, physics_dict)
+                        if parsed_v and resolved_pos is not None:
+                            wt_1, _, alt_1 = parsed_v
+                            from fetch_context import get_clinvar_same_position_variants
+                            clinvar_same_pos_records = get_clinvar_same_position_variants(
+                                gene, resolved_pos, wt_1, alt_1
+                            )
+                except Exception as exc:
+                    logger.warning(f"[WARN]  Same-position ClinVar lookup skipped: {exc}")
+                    clinvar_same_pos_records = []
+
+                payload_output_path = os.path.join(_PROJECT_DATA_DIR, "payloads", f"{target_id}_payload.json")
+                payload = phase_4_assemble_payload(
+                    query, ranked_results, confidence_threshold,
+                    output_path=payload_output_path,
+                    physics_vector=physics_dict,
+                    rag_status=_rag_status,
+                    clinical_context=clinical_context,
+                    gene=gene,
+                    variant=variant,
+                    pdb_path=pdb_path,
+                    corpus_chunks=corpus_chunks,
+                    clinvar_same_pos_records=clinvar_same_pos_records,
+                )
+            else:
+                logger.info("[SKIP]  Skipping Phase 4")
+                payload = {
+                    "status": "skipped",
+                    "query": query,
+                    "evidence": []
+                }
 
         logger.info("=" * 70)
         logger.info("[OK] PIPELINE COMPLETE")
